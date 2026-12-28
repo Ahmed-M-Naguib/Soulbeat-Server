@@ -451,10 +451,14 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
     return `${name} sent something.`;
   }
 
+  /** The next news for this person, at most 200. Empty only when nothing is left, however much is not meant for them. */
   function eventsAfter(roomId, after, viewerId) {
-    return db.prepare(`
-      SELECT * FROM events WHERE room_id = ? AND revision > ? ORDER BY revision ASC LIMIT 200
-    `).all(roomId, after).map(mapEvent).filter((event) => isFor(viewerId, event));
+    const next = db.prepare("SELECT * FROM events WHERE room_id = ? AND revision > ? ORDER BY revision ASC LIMIT 200");
+    for (;;) {
+      const rows = next.all(roomId, after), events = rows.map(mapEvent).filter((event) => isFor(viewerId, event));
+      if (events.length || rows.length < 200) return events;
+      after = rows.at(-1).revision;
+    }
   }
 
   /** Tells one person that something they may be looking at has changed. */
@@ -647,6 +651,11 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
 
       const user = requireUser(req, res);
       if (!user) return;
+      // Only an account that Apple vouches for gets in from outside without the key, also when it was made at home.
+      if (isGuest(req) && !user.apple_sub) {
+        sendError(res, 403, "server_key_required", "Open the connect link from the Soulbeat server on this device.");
+        return;
+      }
 
       if (method === "GET" && path === "/v1/server") {
         // The key and the address at home are only for those who have the key already, or are at home.
@@ -962,7 +971,8 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
             res.write(`event: ${event.type}\n`);
             res.write(`data: ${JSON.stringify(event)}\n\n`);
           };
-          for (const event of eventsAfter(roomId, after, user.id)) writeEvent(event);
+          // All of it, because what comes next has a higher number and would hide what is missing.
+          for (let missed = eventsAfter(roomId, after, user.id); missed.length; missed = eventsAfter(roomId, missed.at(-1).revision, user.id)) missed.forEach(writeEvent);
           const unsubscribe = hub.subscribe(roomId, writeEvent);
           const ping = setInterval(() => res.write(": ping\n\n"), 15_000);
           req.on("close", () => {

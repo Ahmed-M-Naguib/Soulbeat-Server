@@ -144,8 +144,9 @@ export function createPushSender({ db, now, appleKey, pause = (ms) => new Promis
   function mayDisturb(userId, loud) {
     const user = db.prepare("SELECT availability FROM users WHERE id = ?").get(userId);
     if (!user || (!loud && ["quiet", "hidden"].includes(user.availability))) return false;
-    // A phone that is recording for its owner's safety must stay silent.
-    return !db.prepare("SELECT 1 FROM sos WHERE user_id = ? AND ended_at IS NULL").get(userId);
+    // A phone that is recording for its owner's safety must stay silent. An alert of someone else gets through
+    // while the person only tries the button out, and when nothing has come from their own phone for a while.
+    return !db.prepare("SELECT 1 FROM sos WHERE user_id = ? AND ended_at IS NULL AND (? = 0 OR (practice = 0 AND last_at > ?))").get(userId, loud ? 1 : 0, now() - 5 * MINUTE);
   }
 
   /**

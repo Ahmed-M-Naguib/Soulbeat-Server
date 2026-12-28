@@ -68,7 +68,8 @@ async function fill(a, b, room, word) {
   ok(await call(b, "/v1/health/summary", { partnerId: a.id, day: today, steps: 7_777, heartRate: { latest: 71, at: Date.now() } }));
   ok(await call(b, "/v1/health/live", { partnerId: a.id, bpm: 72 }));
   ok(await put(b, "/v1/body", { kind: "weight", day: today, value: 61.5 }));
-  made.note = ok(await call(a, `${at}/notes`, { title: `${word} note`, items: [`${word} item`] })).note.id;
+  const { note } = ok(await call(a, `${at}/notes`, { title: `${word} note`, items: [`${word} item`] }));
+  [made.note, made.item, made.code] = [note.id, note.items[0].id, await codeFor(a, room)];
   made.reminder = ok(await call(a, `${at}/reminders`, { title: `${word} reminder`, dueAt: Date.now() + 9e6 })).reminder.id;
   made.sticker = ok(await call(a, `${at}/stickers`, undefined, { method: "POST", raw: PNG, type: "image/png" })).sticker.id;
   made.tune = ok(await call(a, `${at}/tunes`, undefined, { method: "POST", raw: wav(), type: "audio/wav" })).tune.id;
@@ -97,11 +98,11 @@ async function lookAround(who, them, room, made) {
     assert.ok([403, 404].includes(status), `${path} answered ${status}`);
   }
   const changes = [
-    ...["/reactions", "/attention", "/haptics", "/taps", "/touches", "/messages", "/canvas", "/drawings", "/notes", "/reminders", "/stickers", "/tunes", "/media", "/media/films", "/voice", "/invites", "/palette", "/receipts", "/live/join", "/live/chunk", "/live/state", "/call/join", "/call/chunk?kind=video", "/leave", "/members/remove"].map((path) => ["POST", at + path]),
+    ...["/reactions", "/attention", "/haptics", "/taps", "/touches", "/messages", "/canvas", "/drawings", "/notes", "/reminders", "/stickers", "/tunes", "/media", "/media/films", "/voice", "/invites", "/palette", "/receipts", "/live/join", "/live/leave", "/live/chunk", "/live/state", "/call/join", "/call/leave", "/call/state", "/call/chunk?kind=video", "/call/chunk?kind=draw", "/media/films/x", "/leave", "/members/remove"].map((path) => ["POST", at + path]),
     ["PATCH", at], ["PATCH", `/v1/notes/${made.note}`], ["DELETE", `/v1/notes/${made.note}`], ["POST", `/v1/notes/${made.note}/items`],
-    ["PATCH", `/v1/reminders/${made.reminder}`], ["DELETE", `/v1/reminders/${made.reminder}`], ["POST", `/v1/reminders/${made.reminder}/complete`],
+    ["PATCH", `/v1/reminders/${made.reminder}`], ["DELETE", `/v1/reminders/${made.reminder}`], ["POST", `/v1/reminders/${made.reminder}/complete`], ["POST", `/v1/reminders/${made.reminder}/snooze`], ["PATCH", `/v1/notes/${made.note}/items/${made.item}`], ["DELETE", `/v1/notes/${made.note}/items/${made.item}`], ["POST", `/v1/invites/${made.code}/revoke`],
     ["POST", `/v1/drawings/${made.drawing}/open`], ["DELETE", `/v1/drawings/${made.drawing}`], ["DELETE", `/v1/stickers/${made.sticker}`], ["DELETE", `/v1/tunes/${made.tune}`], ["DELETE", `/v1/media/${made.media}`], ["DELETE", `/v1/voice/${made.voice}`],
-    ["POST", `/v1/safety/${made.sos}/end`], ["POST", `/v1/safety/${made.sos}/felt`], ["POST", `/v1/safety/${made.sos}/place`], ["DELETE", `/v1/safety/${made.sos}`],
+    ["POST", `/v1/safety/${made.sos}/end`], ["POST", `/v1/safety/${made.sos}/felt`], ["POST", `/v1/safety/${made.sos}/place`], ["POST", `/v1/safety/${made.sos}/declined`], ["POST", `/v1/safety/${made.sos}/segment?track=mic&seq=0`], ["DELETE", `/v1/safety/${made.sos}`],
   ];
   for (const [method, path] of changes) {
     const { status } = await call(who, path, method === "DELETE" ? undefined : { kind: "heart", title: "x", text: "x", body: "x", phrase: "here", type: "clear", roomId: room }, { method });
@@ -141,6 +142,11 @@ test("someone from another room finds nothing, even with every address in hand",
   const all = seen.join("\n");
   assert.ok(all.includes("Sunword") && all.includes(madeTwo.sos));
   for (const secret of ["Moonword", a.id, b.id, one, ...Object.values(madeOne)]) assert.ok(!all.includes(secret), secret);
+  // What belongs to the other room cannot be used in one's own, and heartbeats go only to one's own.
+  await call(c, `/v1/rooms/${two}/messages`, { text: "Hi", art: `sticker:${madeOne.sticker}`, voice: madeOne.sound });
+  assert.ok(!(await call(d, `/v1/rooms/${two}/events?after=0`)).text.includes(madeOne.sticker));
+  assert.equal((await call(d, `/v1/sounds/${madeOne.sound}`)).status, 404);
+  assert.equal((await beat(c, one)).status, 403);
   // Nobody learns the name behind an id either.
   assert.equal((await call(c, "/v1/blocks", { userId: a.id })).status, 404);
   assert.equal((await call(c, "/v1/reports", { userId: a.id, reason: "x" })).status, 404);
@@ -270,6 +276,7 @@ test("with an open server, guests need Apple and learn neither the key nor the h
   assert.equal((await call(null, "/v1/auth/apple", {}, { headers: guest })).status, 400);
   assert.equal((await call(null, "/v1/rooms", undefined, { headers: guest })).status, 401);
   const eve = await person("Eve");
+  db.prepare("UPDATE users SET apple_sub = 'apple-eve' WHERE id = ?").run(eve.id);
   const { home, away, key } = await call(eve, "/v1/server", undefined, { headers: guest });
   assert.deepEqual({ home, away, key }, { home: null, away: "https://home.example.org", key: null });
   assert.equal((await call(eve, "/v1/server", undefined, { headers: { ...guest, "x-soulbeat-key": "k" } })).key, "k");

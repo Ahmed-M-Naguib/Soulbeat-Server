@@ -375,7 +375,7 @@ export function openDatabase(dataDir = config.dataDir) {
     ["users", "terms_version", "TEXT"], ["users", "terms_at", "INTEGER"], ["users", "apple_grant", "TEXT"],
     ["devices", "kind", "TEXT NOT NULL DEFAULT 'app'"], ["devices", "device", "TEXT"], ["devices", "quiet", "TEXT"], ["devices", "sound", "TEXT"], ["devices", "rings", "TEXT"],
     ["devices", "sandbox", "INTEGER"], ["devices", "reached_at", "INTEGER"],
-    ["memberships", "seen_at", "INTEGER"], ["sos", "room_id", "TEXT"], ["sos_contacts", "room_id", "TEXT"],
+    ["memberships", "seen_at", "INTEGER"], ["sos", "room_id", "TEXT"], ["sos", "answers", "TEXT"], ["sos_contacts", "room_id", "TEXT"],
   ]) {
     if (!db.prepare(`PRAGMA table_info(${table})`).all().some((column) => column.name === name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
   }

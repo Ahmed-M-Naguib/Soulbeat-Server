@@ -16,6 +16,8 @@ const SILENT_AFTER_MS = 20_000;
 const TICKET_MS = 6 * HOUR;
 const REPEAT_MS = 45_000;
 const REPEAT_TIMES = 12;
+/** After this long without anything from the phone, pressing the button again is a new cry for help. */
+const CALL_AGAIN_MS = 2 * 60_000;
 
 /**
  * A person in danger sends their place, sound, and cameras to people they chose before.
@@ -98,20 +100,37 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
     void alerts.alert({ kind: sos.practice ? "practice" : kind, topics });
   }
 
-  // Who has opened a running alert, and how often the others were told again.
-  const looked = new Set(), repeats = new Map();
-  // Who hung up. Their phone stops ringing, and the notifications go on until they look.
-  const declined = new Set();
+  /**
+   * Who has opened a running alert (`looked`), who hung up (`declined`), and how often and when the others were told again.
+   * Whoever hung up is not rung any more, and the notifications go on until they look. Stored, because a restart must not ring them again.
+   */
+  const answersTo = (sos) => ({ looked: [], declined: [], times: 0, at: sos.started_at, ...JSON.parse(sos.answers || "{}") });
+  const keepAnswers = (sos, answers) => db.prepare("UPDATE sos SET answers = ? WHERE id = ?").run(answers && JSON.stringify(answers), sos.id);
+  function noteAnswer(sos, kind, userId) {
+    const answers = answersTo(sos);
+    if (sos.ended_at || answers[kind].includes(userId)) return;
+    answers[kind].push(userId);
+    keepAnswers(sos, answers);
+  }
+
+  /** Tells everyone who was chosen, in every way there is. */
+  function cry(sos) {
+    tell(sos, "sos.started");
+    for (const viewer of reachable(sos)) ring?.(viewer, sos, roomWith(sos, viewer));
+    tellOutside(sos, "started");
+  }
+
   /** Nobody should miss the one notification that counts, so it comes again until they look. */
   function remind(sos) {
     if (sos.practice) return;
-    const last = repeats.get(sos.id) || { at: sos.started_at, times: 0 };
+    const last = answersTo(sos);
     if (last.times >= REPEAT_TIMES || now() - last.at < REPEAT_MS) return;
-    const missing = reachable(sos).filter((viewer) => !looked.has(`${sos.id} ${viewer}`));
-    repeats.set(sos.id, { at: now(), times: last.times + 1 });
+    const missing = reachable(sos).filter((viewer) => !last.looked.includes(viewer));
+    if (!missing.length) return;
+    keepAnswers(sos, { ...last, at: now(), times: last.times + 1 });
     for (const viewer of missing) {
       notify?.(viewer, sos);
-      if (!declined.has(`${sos.id} ${viewer}`)) ring?.(viewer, sos, roomWith(sos, viewer));
+      if (!last.declined.includes(viewer)) ring?.(viewer, sos, roomWith(sos, viewer));
     }
     const topics = missing.map(topicOf).filter(Boolean);
     if (topics.length) void alerts.alert({ kind: "started", topics });
@@ -137,8 +156,7 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
     tell(sos, "sos.ended", { confirmed: !reason });
     // Nobody needs to hear about the end of a practice twice.
     if (!sos.practice) tellOutside(sos, reason ? "unconfirmed" : "ended");
-    repeats.delete(sos.id);
-    for (const viewer of viewersOf(sos)) for (const those of [looked, declined]) those.delete(`${sos.id} ${viewer}`);
+    keepAnswers(sos, null);
   }
 
   async function handle({ req, res, method, path, url, user }) {
@@ -178,8 +196,9 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
       if (method === "GET") {
         const all = db.prepare("SELECT * FROM sos WHERE user_id = ? OR instr(viewers, ?) > 0 ORDER BY started_at DESC LIMIT 200").all(user.id, user.id).filter((sos) => maySee(sos, user.id));
         const roomId = url.searchParams.get("roomId");
-        // One's own that is still running is shown everywhere, so that it can be ended.
-        const here = all.filter((sos) => !roomId || !sos.room_id || sos.room_id === roomId || (sos.user_id === user.id && !sos.ended_at));
+        // One's own is shown everywhere while it is running, so that it can be ended, and after leaving its room, so that it is not lost.
+        const isHome = (sos) => Boolean(db.prepare("SELECT 1 FROM memberships WHERE room_id = ? AND user_id = ?").get(sos.room_id, user.id));
+        const here = all.filter((sos) => !roomId || !sos.room_id || sos.room_id === roomId || (sos.user_id === user.id && (!sos.ended_at || !isHome(sos))));
         send(res, 200, { items: here.slice(0, 50).map(shown) });
         return true;
       }
@@ -195,6 +214,10 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
       if (open && now() - open.started_at < LONGEST_MS && Boolean(open.practice) === Boolean(body.practice)) {
         const next = Object.fromEntries(TRACKS.map((track) => [track, (db.prepare("SELECT max(seq) AS last FROM sos_segments WHERE sos_id = ? AND track = ?").get(open.id, track).last ?? -1) + 1]));
         touch(open);
+        if (!open.practice && now() - open.last_at > CALL_AGAIN_MS) {
+          keepAnswers(open, { at: now() });
+          cry(open);
+        }
         send(res, 200, { item: shown(open), next });
         return true;
       }
@@ -203,9 +226,7 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
       db.prepare("INSERT INTO sos (id, user_id, viewers, practice, started_at, last_at, room_id) VALUES (?, ?, ?, ?, ?, ?, ?)")
         .run(sosId, user.id, JSON.stringify(viewers), body.practice ? 1 : 0, now(), now(), roomId);
       const sos = find(sosId);
-      tell(sos, "sos.started");
-      for (const viewer of reachable(sos)) ring?.(viewer, sos, roomWith(sos, viewer));
-      tellOutside(sos, "started");
+      cry(sos);
       send(res, 201, { item: shown(sos), next: { front: 0, back: 0, mic: 0 } });
       return true;
     }
@@ -220,7 +241,7 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
     const isMine = sos.user_id === user.id;
 
     if (method === "GET" && !what) {
-      if (!isMine && !sos.ended_at) looked.add(`${sos.id} ${user.id}`);
+      if (!isMine) noteAnswer(sos, "looked", user.id);
       send(res, 200, { item: shown(sos), places: places(sos.id, Number(url.searchParams.get("after")) || 0) });
       return true;
     }
@@ -233,7 +254,7 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
       return true;
     }
     if (method === "POST" && what === "declined" && !isMine) {
-      if (!sos.ended_at) declined.add(`${sos.id} ${user.id}`);
+      noteAnswer(sos, "declined", user.id);
       send(res, 200, { ok: true });
       return true;
     }
