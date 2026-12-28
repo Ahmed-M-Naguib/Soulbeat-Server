@@ -62,7 +62,9 @@ export function createCare({ db, now, grantedMetrics, blockedEitherWay, sharedRo
       const partnerId = url.searchParams.get("partnerId") || "";
       const partner = partnerId && sharedRoom(user.id, partnerId) && !blockedEitherWay(user.id, partnerId) ? partnerId : null;
       const alerts = db.prepare("SELECT * FROM care_alerts WHERE user_id = ? ORDER BY created_at DESC LIMIT 30").all(user.id)
-        .filter((alert) => allowed(alert.kind, alert.subject_id, user.id));
+        
+        // Only the person who was asked about. Another room is not the place for theirs.
+        .filter((alert) => alert.subject_id === user.id || (alert.subject_id === partner && allowed(alert.kind, partner, user.id)));
       send(res, 200, {
         rules: [...rulesFor(user.id, user.id), ...(partner ? rulesFor(user.id, partner) : [])].map(publicRule),
         // Nobody is watched without being able to see it.

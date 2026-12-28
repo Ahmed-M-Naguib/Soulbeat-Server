@@ -1,3 +1,4 @@
+import { forgetStrangers, sharedRoom } from "./apart.js";
 import { quietText } from "./quiet.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -28,7 +29,7 @@ function liveRoom(state, roomId) {
 }
 
 export async function handleFeatures(ctx) {
-  const { req, res, method, path, url, user, db, state, appendEvent, requireMember, roomMembers, blockedEitherWay, canSendToRoom, allow, now, dataDir, deviceIsActive, voiceMuted, push, care, publishTo, notes, drawings, calls } = ctx;
+  const { req, res, method, path, url, user, db, state, appendEvent, requireMember, roomMembers, blockedEitherWay, canSendToRoom, allow, now, dataDir, deviceIsActive, voiceMuted, push, care, publishTo, notes, drawings, calls, isMember } = ctx;
 
   if (await notes(ctx) || await drawings.handle(ctx)) return true;
 
@@ -41,7 +42,7 @@ export async function handleFeatures(ctx) {
     if (method === "POST" && rest === "/leave") {
       const leaving = db.prepare("SELECT role FROM memberships WHERE room_id = ? AND user_id = ?").get(roomId, user.id);
       db.prepare("DELETE FROM memberships WHERE room_id = ? AND user_id = ?").run(roomId, user.id);
-      calls.remove(roomId, user.id);
+      partFrom(ctx, roomId, user.id);
       if (leaving?.role === "owner") {
         const next = db.prepare("SELECT user_id FROM memberships WHERE room_id = ? ORDER BY joined_at ASC LIMIT 1").get(roomId);
         if (next) db.prepare("UPDATE memberships SET role = 'owner' WHERE room_id = ? AND user_id = ?").run(roomId, next.user_id);
@@ -318,7 +319,7 @@ export async function handleFeatures(ctx) {
     if (method === "GET" && rest === "/live/chunks") {
       const after = Number(url.searchParams.get("after") || 0);
       const live = liveRoom(state, roomId);
-      const fresh = () => live.chunks.filter((chunk) => chunk.seq > after
+      const fresh = () => !isMember(roomId, user.id) ? [] : live.chunks.filter((chunk) => chunk.seq > after
         && chunk.userId !== user.id
         && now() - chunk.createdAt < LIVE_CHUNK_MAX_AGE_MS
         && !blockedEitherWay(user.id, chunk.userId)
@@ -541,7 +542,7 @@ export async function handleFeatures(ctx) {
       sendError(res, 400, "invalid_owner", "Fetch a partner summary, not your own.");
       return true;
     }
-    if (blockedEitherWay(user.id, ownerId)) {
+    if (blockedEitherWay(user.id, ownerId) || !sharedRoom(db, user.id, ownerId)) {
       send(res, 200, { summary: null });
       return true;
     }
@@ -589,8 +590,8 @@ export async function handleFeatures(ctx) {
     const kind = ["widgets", "calls"].includes(body.kind) ? body.kind : "app", device = String(body.device || "").slice(0, 64) || null;
     // Only the name of a file on the device. The sound itself never comes here.
     const sound = /^[\w-]{1,60}\.(caf|wav)$/.test(body.sound) ? body.sound : null;
-    // What may ring like a phone call there. Nothing does until the person turns it on.
-    const rings = kind === "calls" ? ["live", "video"].filter((what) => Array.isArray(body.rings) && body.rings.includes(what)).join() : null;
+    // What may ring like a phone call there. Live voice and video only do when the person turned that on; the app asks for safety alerts by itself.
+    const rings = kind === "calls" ? ["live", "video", "sos"].filter((what) => Array.isArray(body.rings) && body.rings.includes(what)).join() : null;
     if (!token || token.length > 400 || !/^[\w-]+$/.test(token)) {
       sendError(res, 400, "invalid_device", "A device token is required.");
       return true;
@@ -710,9 +711,17 @@ function firstTime(dueAt, repeat, timeZone, updatedAt, assigneeId) {
   return { dueAt: first, updatedAt, assigneeId, repeat: repeat && JSON.stringify(repeat), anchor: first, zone };
 }
 
-/** Ends live voice for a device whose app is no longer open. */
-export function endLiveFor(state, userId, device, appendEvent) {
+/** After someone left a room or was removed: nothing goes on there for them, and nobody keeps what the two shared. */
+export function partFrom({ db, state, calls }, roomId, userId) {
+  calls.remove(roomId, userId);
+  state.live.get(roomId)?.participants.delete(userId);
+  forgetStrangers(db);
+}
+
+/** Ends live voice for a device whose app is no longer open, or is open in the room `except`. */
+export function endLiveFor(state, userId, device, appendEvent, except = null) {
   for (const [roomId, live] of state.live) {
+    if (roomId === except) continue;
     if (live.participants.get(userId)?.device !== device) continue;
     live.participants.delete(userId);
     appendEvent(roomId, userId, "live.left", { userId });
@@ -729,16 +738,6 @@ function publicLive(live, deviceIsActive) {
   return {
     participants: [...live.participants.values()],
   };
-}
-
-export function sharedRoom(db, a, b) {
-  if (!a || !b || a === b) return null;
-  return db.prepare(`
-    SELECT memberships.room_id
-    FROM memberships
-    JOIN memberships AS other ON other.room_id = memberships.room_id
-    WHERE memberships.user_id = ? AND other.user_id = ?
-  `).get(a, b)?.room_id ?? null;
 }
 
 export function grantedMetrics(db, ownerId, partnerId) {

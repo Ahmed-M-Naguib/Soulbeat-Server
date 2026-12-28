@@ -20,12 +20,13 @@ The schema is in `db.js`. A new column in an existing table also needs an entry 
 
 ## Rules that must hold
 
+- **Rooms are separate worlds** (`apart.js`). `room_people` remembers everyone who was ever in a room, and a room fits `config.roomCap` people, so nobody new can read what a pair left behind. Anything about two people goes through `sharedRoom`, and anything about presence takes a room. A person in two rooms must look like two people who know nothing of each other. Whoever leaves gets nothing more, also on open connections, and `forgetStrangers` deletes what one shared with the other. `test/apart.test.js` walks through every address with someone from another room: add new routes there.
 - **Encryption** (`vault.js`): content is sealed with AES-256-GCM before it is written, and opened by the database wrapper when it is read. A new column or file with content must be added to the list there. The content cannot be searched with SQL.
 - **Blocking** works in both directions. Respect `visibleTo`, `blockedEitherWay`, and `canSendToRoom`.
 - **Health** is shared per value and person, and off until allowed.
 - **Positions** never leave the server as distance (`nearness.js`). The one exception is a safety recording, and only for the people whom its owner chose.
-- **Safety** (`safety.js`): a recording can be started only by its owner's device, never from afar. Pieces are stored at once and served as HLS through a short-lived ticket. A real one can be deleted one day after it ended.
-- **Access** (`access.js`): accounts with only a name are not verified, so requests from outside need the server key. `TEST_ACCOUNTS=0` turns off both, for a public server where everyone signs in with Apple. Never turn off only one of them.
+- **Safety** (`safety.js`): a recording can be started only by its owner's device, never from afar. Pieces are stored at once and served as HLS through a short-lived ticket. A real one can be deleted one day after it ended. Contacts and alerts belong to one room. An alert rings like a phone call (`ring` in `apns.js`, kind `sos`) and comes as a notification, both again until someone looks; hanging up stops only the ringing.
+- **Access** (`access.js`): accounts with only a name are not verified, so requests from outside need the server key. `TEST_ACCOUNTS=0` turns off both, for a public server where everyone signs in with Apple. Never turn off only one of them. `"openToApple": true` in `settings.json` lets in people without the key, but only with Sign in with Apple, and they learn neither the key nor the home address (`isGuest`).
 - **Push** (`apns.js`): what goes to Apple holds the name and the kind of news, never words, places, or health values. Quiet times are kept per device; safety alerts ignore them.
 - `retention.js` and the text of `/v1/privacy` state the same periods. Change them together.
 - `config.termsVersion` has to match the version in the app. Otherwise nobody is asked to agree.

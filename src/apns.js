@@ -149,17 +149,18 @@ export function createPushSender({ db, now, appleKey, pause = (ms) => new Promis
   }
 
   /**
-   * Rings like a phone call on the iPhones where the person turned that on for `kind` ("live" or "video").
+   * Rings like a phone call on the iPhones where that is on for `kind` ("live", "video", or "sos").
    * Returns the devices that ring, so they do not get a notification as well.
+   * `loud` is for safety alerts: they ring in quiet times too. `skip` says on which devices the app is open.
    */
-  async function ring(userId, { room, from, name, kind }) {
-    if (!enabled() || !mayDisturb(userId)) return [];
+  async function ring(userId, { room, from, name, kind, sos, practice, loud = false, skip = () => false }) {
+    if (!enabled() || !mayDisturb(userId, loud)) return [];
     const devices = db.prepare("SELECT * FROM devices WHERE user_id = ? AND kind = 'calls'").all(userId)
-      .filter((device) => device.rings?.split(",").includes(kind) && !isQuiet(device.quiet, now()));
+      .filter((device) => device.rings?.split(",").includes(kind) && (loud || !isQuiet(device.quiet, now())) && !skip(device.device));
     const rung = await Promise.all(devices.map(async (device) => {
       // Too late is worse than never: nobody wants a call that is already over.
       const headers = { "apns-push-type": "voip", "apns-priority": "10", "apns-expiration": String(Math.floor(now() / 1000) + 30) };
-      return await deliver(device, headers, { aps: {}, room, from, name, call: kind }, [0]).catch(() => false) ? device.device : null;
+      return await deliver(device, headers, { aps: {}, room, from, name, call: kind, ...(sos ? { sos } : {}), ...(practice ? { practice: true } : {}) }, loud ? [0, 1_500] : [0]).catch(() => false) ? device.device : null;
     }));
     return rung.filter(Boolean);
   }

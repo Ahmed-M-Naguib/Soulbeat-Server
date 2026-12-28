@@ -14,28 +14,25 @@ const WORDS = {
  * Another way to be told about a safety alert, for servers without a key for Apple's push (see `apns.js`), and as a second one next to it.
  *
  * Each person can get an address of their own at a notification service that understands ntfy (https://ntfy.sh), and
- * listen to it with that app. `settings.json` in the data folder can name another service of this kind, and more
- * addresses that hear about every real alert:
- * { "alertServer": "https://ntfy.example.org", "alertUrls": ["https://ntfy.sh/a-long-secret-name"] }.
+ * listen to it with that app. `settings.json` in the data folder can name another service of this kind:
+ * { "alertServer": "https://ntfy.example.org" }.
+ * Only the people whom someone chose hear of an alert. There is no address that hears of all of them, because rooms are kept apart.
  * What is sent never says who or where.
  */
 export function createAlerts({ dataDir, send = fetch, pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) }) {
   const isAddress = (url) => /^https?:\/\//.test(url);
 
-  function settings() {
-    try {
-      const { alertUrls, alertServer } = JSON.parse(readFileSync(join(dataDir, "settings.json"), "utf8"));
-      return { urls: (Array.isArray(alertUrls) ? alertUrls : []).filter(isAddress).slice(0, 5), server: isAddress(alertServer) ? alertServer : null };
-    } catch { return { urls: [], server: null }; }
-  }
-
-  const server = () => (settings().server || "https://ntfy.sh").replace(/\/+$/, "");
+  const server = () => {
+    let own = null;
+    try { own = JSON.parse(readFileSync(join(dataDir, "settings.json"), "utf8")).alertServer; } catch { /* none */ }
+    return (isAddress(own) ? own : "https://ntfy.sh").replace(/\/+$/, "");
+  };
 
   /** True when every address took it. */
-  async function alert({ kind = "started", topics = [], everyone = false } = {}) {
+  async function alert({ kind = "started", topics = [] } = {}) {
     const calm = kind === "practice" || kind === "ended";
     const message = { text: WORDS[kind], priority: calm ? "default" : "urgent", tags: calm ? "heart" : "rotating_light", page: "safety" };
-    const urls = [...new Set([...topics.map((topic) => `${server()}/${topic}`), ...(everyone ? settings().urls : [])])];
+    const urls = [...new Set(topics)].map((topic) => `${server()}/${topic}`);
     const answers = await Promise.all(urls.map((url) => post(url, message, [0, 1_500, 6_000])));
     return answers.every(Boolean);
   }

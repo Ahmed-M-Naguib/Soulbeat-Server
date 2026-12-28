@@ -1,4 +1,5 @@
 import { createServer } from "node:http";
+import { forgetStrangers, hasPlaceFor, haveMet, sharedRoom } from "./apart.js";
 import { config } from "./config.js";
 import { openDatabase } from "./db.js";
 import { bearer, readJson, send, sendError } from "./http.js";
@@ -10,7 +11,7 @@ import { createBody } from "./body.js";
 import { createCalls } from "./calls.js";
 import { createCare } from "./care.js";
 import { createDrawings } from "./drawings.js";
-import { createFeatureState, endLiveFor, grantedMetrics, handleFeatures, sharedRoom } from "./features.js";
+import { createFeatureState, endLiveFor, grantedMetrics, handleFeatures, partFrom } from "./features.js";
 import { createAlerts } from "./alerts.js";
 import { createNews } from "./news.js";
 import { createMedia } from "./media.js";
@@ -23,8 +24,9 @@ import { createPalettes } from "./palette.js";
 import { createSafety } from "./safety.js";
 import { createStickers } from "./stickers.js";
 import { createTunes } from "./tunes.js";
+import { welcome } from "./welcome.js";
 import { createAppleKey, createPushSender } from "./apns.js";
-import { clientAddress, hasServerKey, homeAddress, isRemote, loadServerKey } from "./access.js";
+import { clientAddress, hasServerKey, homeAddress, isOpenToApple, isRemote, loadServerKey } from "./access.js";
 
 function now() {
   return Date.now();
@@ -43,6 +45,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
   const resolvedDataDir = dataDir || config.dataDir;
   const db = openDatabase(resolvedDataDir);
   runRetention(db, resolvedDataDir);
+  forgetStrangers(db);
   const hub = createHub();
   const allow = createRateLimiter();
   const featureState = createFeatureState();
@@ -64,6 +67,9 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
   // Which page each device is on. In memory, like subscribers: it is only true right now.
   const whereabouts = new Map();
   const lastPresence = new Map();
+
+  /** A request from outside without the server key. */
+  const isGuest = (req) => testAccounts && (reach.isPublic || isRemote(req)) && !hasServerKey(req, reach.key);
 
   function userByToken(accessToken) {
     if (!accessToken) return null;
@@ -146,8 +152,14 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
     return actorId === viewerId || !blockedEitherWay(viewerId, actorId);
   }
 
-  /** Some events are meant for one person in the room. */
+  /** For open connections. Someone who left a minute ago can still have one, and hears only that they are out. */
   function canSee(viewerId, event) {
+    if (!membership(event.roomId, viewerId)) return event.type === "member.left" && event.payload?.userId === viewerId;
+    return isFor(viewerId, event);
+  }
+
+  /** Some events are meant for one person in the room. */
+  function isFor(viewerId, event) {
     return visibleTo(viewerId, event.actorId) && (!event.payload?.to || event.payload.to === viewerId);
   }
 
@@ -160,7 +172,8 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
     `).all(roomId);
   }
 
-  function presenceFor(userId, viewerId = userId) {
+  /** With `roomId`, only what the person does in that room. Whoever is with someone else is simply not here. */
+  function presenceFor(userId, viewerId = userId, roomId = null) {
     const row = db.prepare("SELECT * FROM presence WHERE user_id = ?").get(userId);
     if (!row) {
       return { state: "offline", availability: "available", lastSeenAt: null, stale: true };
@@ -168,23 +181,27 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
     if (viewerId !== userId && row.availability === "hidden") {
       return { state: "offline", availability: "hidden", lastSeenAt: null, stale: true, appState: "inactive" };
     }
-    const ageSec = (now() - row.last_seen_at) / 1000;
-    const online = ageSec <= config.presenceTimeoutSec && row.app_state === "active";
+    const seenHere = roomId && membership(roomId, userId)?.seen_at;
+    const lastSeenAt = !roomId || (!seenHere && (!row.room_id || row.room_id === roomId)) ? row.last_seen_at : seenHere || null;
+    const isElsewhere = Boolean(roomId && currentPlace(userId) && !currentPlace(userId, roomId));
+    const ageSec = lastSeenAt ? (now() - lastSeenAt) / 1000 : Infinity;
+    const online = ageSec <= config.presenceTimeoutSec && row.app_state === "active" && !isElsewhere;
     return {
       state: online ? "online" : ageSec <= 15 * 60 ? "recent" : "offline",
       availability: row.availability,
-      lastSeenAt: row.last_seen_at,
+      lastSeenAt,
       stale: !online,
-      appState: row.app_state,
+      appState: isElsewhere ? "inactive" : row.app_state,
       focused: Boolean(row.focused_at) && now() - row.focused_at < config.focusMaxMs,
-      page: online ? currentPlace(userId)?.page ?? null : null,
+      page: online ? currentPlace(userId, roomId)?.page ?? null : null,
     };
   }
 
-  /** The active device that changed page most recently. */
-  function currentPlace(userId) {
+  /** The active device that changed page most recently, in one room or in any. */
+  function currentPlace(userId, roomId = null) {
     let best = null;
     for (const place of whereabouts.get(userId)?.values() || []) {
+      if (roomId && place.room && place.room !== roomId) continue;
       if (!place.active || now() - place.at > config.presenceTimeoutSec * 1000) continue;
       if (!best || place.changedAt > best.changedAt) best = place;
     }
@@ -198,15 +215,17 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
 
   /** Tells the person's rooms at once when they arrive, leave, or change page. Not stored. */
   function publishPresence(userId) {
-    const presence = presenceFor(userId, null);
-    const summary = `${presence.state}|${presence.availability}|${presence.page}|${presence.focused}`;
-    if (lastPresence.get(userId) === summary) return;
-    lastPresence.set(userId, summary);
+    const told = lastPresence.get(userId) || new Map();
+    lastPresence.set(userId, told);
     const rooms = db.prepare(`
       SELECT rooms.id, rooms.revision FROM memberships JOIN rooms ON rooms.id = memberships.room_id
       WHERE memberships.user_id = ?
     `).all(userId);
     for (const room of rooms) {
+      const presence = presenceFor(userId, null, room.id);
+      const summary = `${presence.state}|${presence.availability}|${presence.page}|${presence.focused}`;
+      if (told.get(room.id) === summary) continue;
+      told.set(room.id, summary);
       hub.publish(room.id, {
         revision: room.revision, roomId: room.id, actorId: userId, type: "presence", payload: presence, createdAt: now(),
       });
@@ -247,7 +266,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
 
   // Someone who just stops answering is announced too, not only noticed on the next look.
   const sweep = setInterval(() => {
-    for (const [userId, summary] of lastPresence) if (summary.startsWith("online")) publishPresence(userId);
+    for (const [userId, told] of lastPresence) if ([...told.values()].some((summary) => summary.startsWith("online"))) publishPresence(userId);
   }, 5_000);
   sweep.unref();
   const nearSweep = setInterval(() => nearness.sweep(), 30_000);
@@ -280,7 +299,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
         ...publicUser(member),
         presence: blocked
           ? { state: "offline", availability: "hidden", lastSeenAt: null, stale: true, appState: "inactive" }
-          : presenceFor(member.id, viewerId),
+          : presenceFor(member.id, viewerId, roomId),
         isSelf: member.id === viewerId,
         blocked,
         voiceMuted: voiceMuted(viewerId, member.id),
@@ -292,6 +311,8 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
       id: room.id,
       name: room.name,
       revision: room.revision,
+      // Someone who left can come back here, but nobody new can come in.
+      closed: members.length < config.roomCap && !hasPlaceFor(db, roomId, null, config.roomCap),
       members,
       latest: latestFeeling(roomId, viewerId),
       recent: recentFeelings(roomId, viewerId),
@@ -356,11 +377,11 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
         if (member.id === actorId || !canSee(member.id, event)) continue;
         if (type === "live.joined" && (voiceMuted(member.id, actorId) || payload.video)) continue;
         // Someone with the app open already sees these as they happen.
-        if (notifyGapMs[type] && currentPlace(member.id)) continue;
+        if (notifyGapMs[type] && currentPlace(member.id, roomId)) continue;
         const notice = { title, body, page: notificationPage(type, payload), urgent, loud, room: roomId, revision, type };
         if (rings) void push.ring(member.id, { room: roomId, from: actorId, name, kind: rings }).then((without) => tells && push.notify(member.id, { ...notice, without }));
         else void push.notify(member.id, notice);
-        if (tells && !currentPlace(member.id) && !push.reaches(member.id)) tellNews(member.id, type, payload, actorId);
+        if (tells && !currentPlace(member.id, roomId) && !push.reaches(member.id)) tellNews(member.id, type, payload, actorId);
       }
     }
     if (widgetsSoon.has(type) || widgetsCalm.has(type)) {
@@ -424,7 +445,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
   function eventsAfter(roomId, after, viewerId) {
     return db.prepare(`
       SELECT * FROM events WHERE room_id = ? AND revision > ? ORDER BY revision ASC LIMIT 200
-    `).all(roomId, after).map(mapEvent).filter((event) => canSee(viewerId, event));
+    `).all(roomId, after).map(mapEvent).filter((event) => isFor(viewerId, event));
   }
 
   /** Tells one person that something they may be looking at has changed. */
@@ -438,13 +459,21 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
   const notes = createNotes(shared);
   const drawings = createDrawings(shared);
   const tunes = createTunes({ ...shared, dataDir: resolvedDataDir, allow });
-  const stickers = createStickers({ ...shared, dataDir: resolvedDataDir, allow, sharedRoom: (a, b) => sharedRoom(db, a, b) });
+  const stickers = createStickers({ ...shared, dataDir: resolvedDataDir, allow, sharedRoom: (a, b, roomId) => sharedRoom(db, a, b, roomId) });
   const receipts = createReceipts({ ...shared, publishTo });
   const nearness = createNearness({ ...shared, publishTo, allow, sharedRoom: (a, b) => sharedRoom(db, a, b) });
   const media = createMedia({ ...shared, dataDir: resolvedDataDir, allow });
   const calls = createCalls({ ...shared, deviceIsActive });
-  const safety = createSafety({ ...shared, dataDir: resolvedDataDir, allow, publishTo, sharedRoom: (a, b) => sharedRoom(db, a, b), alerts,
-    ring(viewer, sos) {
+  const safety = createSafety({ ...shared, dataDir: resolvedDataDir, allow, publishTo, sharedRoom: (a, b, roomId) => sharedRoom(db, a, b, roomId), alerts,
+    // A call is the fastest way to be noticed. The notification comes as well, because a Focus can hold back a call.
+    ring(viewer, sos, room) {
+      const name = db.prepare("SELECT display_name FROM users WHERE id = ?").get(sos.user_id)?.display_name || "Someone";
+      void push.ring(viewer, {
+        room, from: sos.user_id, name, kind: "sos", sos: sos.id, practice: Boolean(sos.practice), loud: !sos.practice,
+        skip: (device) => deviceIsActive(viewer, device) && Boolean(currentPlace(viewer, room)),
+      });
+    },
+    notify(viewer, sos) {
       const name = db.prepare("SELECT display_name FROM users WHERE id = ?").get(sos.user_id)?.display_name || "Someone";
       void push.notify(viewer, { title: "Soulbeat", body: notificationBody("sos.started", {}, name), page: "safety", urgent: true, loud: true, type: "sos.started" });
     },
@@ -479,8 +508,9 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
     res.setHeader("access-control-allow-origin", "*");
 
     try {
+      if (method === "GET" && path === "/") return welcome(req, res, process.env.PUBLIC_URL);
       if (method === "GET" && path === "/health") {
-        send(res, 200, { ok: true, service: "soulbeat", time: now(), signIn: testAccounts ? ["apple", "name"] : ["apple"] });
+        send(res, 200, { ok: true, service: "soulbeat", time: now(), signIn: testAccounts && !isGuest(req) ? ["apple", "name"] : ["apple"] });
         return;
       }
 
@@ -493,12 +523,14 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
       // Anyone can make an account with only a name, so strangers on the internet must not get this far.
       // A server without such accounts is open: there, Apple says who somebody is.
       // With a public address, a proxy that forgets its headers must not make strangers look like home.
-      if (testAccounts && (reach.isPublic || isRemote(req)) && !hasServerKey(req, reach.key)) {
+      // With `openToApple`, people without the key can come in too, but only with an account that Apple vouches for.
+      if (isGuest(req) && (!reach.openToApple || path === "/v1/auth/dev")) {
         if (!allow(`key:${clientAddress(req)}`, { windowMs: 60_000, max: 30 })) {
           sendError(res, 429, "rate_limited", "Too many attempts. Try again shortly.");
           return;
         }
-        sendError(res, 403, "server_key_required", "Open the connect link from the Soulbeat server on this device.");
+        if (reach.openToApple) sendError(res, 403, "test_accounts_off", "Sign in with Apple on this server.");
+        else sendError(res, 403, "server_key_required", "Open the connect link from the Soulbeat server on this device.");
         return;
       }
 
@@ -515,7 +547,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
         return;
       }
 
-      if (method === "POST" && path.startsWith("/v1/auth/") && !testAccounts && !allow(`sign-in:${clientAddress(req)}`, config.signInRateLimit)) {
+      if (method === "POST" && path.startsWith("/v1/auth/") && (!testAccounts || isGuest(req)) && !allow(`sign-in:${clientAddress(req)}`, config.signInRateLimit)) {
         sendError(res, 429, "rate_limited", "Too many attempts. Try again shortly.");
         return;
       }
@@ -608,7 +640,9 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
       if (!user) return;
 
       if (method === "GET" && path === "/v1/server") {
-        send(res, 200, { home: reach.home?.() || null, away: reach.away || null, key: reach.key || null });
+        // The key and the address at home are only for those who have the key already, or are at home.
+        const isTrusted = hasServerKey(req, reach.key) || !(reach.isPublic || isRemote(req));
+        send(res, 200, { home: (isTrusted && reach.home?.()) || null, away: reach.away || null, key: (isTrusted && reach.key) || null });
         return;
       }
 
@@ -811,7 +845,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
             return;
           }
           db.prepare("DELETE FROM memberships WHERE room_id = ? AND user_id = ?").run(roomId, targetId);
-          calls.remove(roomId, targetId);
+          partFrom({ db, state: featureState, calls }, roomId, targetId);
           appendEvent(roomId, user.id, "member.left", { userId: targetId });
           send(res, 200, { room: roomSnapshot(roomId, user.id) });
           return;
@@ -969,9 +1003,15 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
 
       if (method === "POST" && path === "/v1/invites/accept") {
         const body = await readJson(req);
+        // Six characters are easy to type, so nobody may try many.
+        if (!allow(`join:${user.id}`, config.joinRateLimit)) {
+          sendError(res, 429, "rate_limited", "Too many attempts. Try again in a minute.");
+          return;
+        }
         const code = String(body.code || "").toUpperCase().replace(/[^A-Z0-9]/g, "");
         const invite = db.prepare("SELECT * FROM invites WHERE code = ?").get(code);
-        if (!invite || invite.revoked || invite.expires_at < now()) {
+        // Each code lets in one person, and only while the one who wrote it is there.
+        if (!invite || invite.revoked || invite.expires_at < now() || (invite.accepted_by && invite.accepted_by !== user.id) || !membership(invite.room_id, invite.created_by)) {
           sendError(res, 404, "invite_invalid", "That invite is invalid or expired.");
           return;
         }
@@ -983,9 +1023,8 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
           sendError(res, 403, "blocked", "This invite is blocked.");
           return;
         }
-        const members = roomMembers(invite.room_id);
-        if (members.length >= config.roomCap && !membership(invite.room_id, user.id)) {
-          sendError(res, 409, "room_full", "Rooms are limited to six people.");
+        if (!hasPlaceFor(db, invite.room_id, user.id, config.roomCap)) {
+          sendError(res, 409, "room_full", "This room already belongs to other people. Ask for an invitation to a new room.");
           return;
         }
         if (!membership(invite.room_id, user.id)) {
@@ -1011,17 +1050,21 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
         }
         const device = String(body.device || "").slice(0, 64);
         if (device) {
+          const before = whereabouts.get(user.id)?.get(device);
           if (!whereabouts.has(user.id)) whereabouts.set(user.id, new Map());
           const devices = whereabouts.get(user.id);
           for (const [key, place] of devices) if (now() - place.at > 10 * 60_000) devices.delete(key);
           const page = config.pages.includes(body.page) ? body.page : null;
-          const before = devices.get(device);
           const active = appState === "active";
           const moved = !before || before.page !== page || (active && !before.active);
-          devices.set(device, { page, active, at: now(), changedAt: moved ? now() : before.changedAt });
+          devices.set(device, { page, room: roomId, active, at: now(), changedAt: moved ? now() : before.changedAt });
           if (!active) {
             endLiveFor(featureState, user.id, device, appendEvent);
             calls.endFor(user.id, device);
+          } else if (roomId && before?.room !== roomId) {
+            // Opened in another room: nothing goes on in the last one.
+            endLiveFor(featureState, user.id, device, appendEvent, roomId);
+            calls.endFor(user.id, device, roomId);
           }
         }
         // An app that waits in the background does not make someone look present.
@@ -1039,6 +1082,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
             last_seen_at = excluded.last_seen_at,
             app_state = excluded.app_state
         `).run(user.id, roomId, availability, seenAt, present ? "active" : "inactive");
+        db.prepare("UPDATE memberships SET seen_at = ? WHERE user_id = ? AND (? IS NULL OR room_id = ?)").run(seenAt, user.id, roomId, roomId);
         db.prepare("UPDATE users SET availability = ? WHERE id = ?").run(availability, user.id);
         publishPresence(user.id);
         send(res, 200, { presence: presenceFor(user.id) });
@@ -1062,6 +1106,10 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
         const targetId = String(body.userId || "");
         if (!targetId || targetId === user.id) {
           sendError(res, 400, "invalid_block", "Choose another user to block.");
+          return;
+        }
+        if (!haveMet(db, user.id, targetId)) {
+          sendError(res, 404, "not_found", "You have not been in a room with this person.");
           return;
         }
         db.prepare(`
@@ -1091,7 +1139,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
       if (method === "PUT" && path === "/v1/voice-mutes") {
         const body = await readJson(req);
         const mutedId = String(body.userId || "");
-        if (mutedId === user.id || !db.prepare("SELECT 1 FROM users WHERE id = ?").get(mutedId)) {
+        if (!sharedRoom(db, user.id, mutedId)) {
           sendError(res, 400, "invalid_mute", "Choose another person to mute.");
           return;
         }
@@ -1115,6 +1163,10 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
         const reason = String(body.reason || "").trim().slice(0, 280);
         if (!targetId || !reason) {
           sendError(res, 400, "invalid_report", "A target and reason are required.");
+          return;
+        }
+        if (!haveMet(db, user.id, targetId)) {
+          sendError(res, 404, "not_found", "You have not been in a room with this person.");
           return;
         }
         db.prepare("INSERT INTO reports (id, reporter_id, target_id, reason, created_at) VALUES (?, ?, ?, ?, ?)")
@@ -1150,6 +1202,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
         state: featureState,
         appendEvent,
         requireMember,
+        isMember: (roomId, userId) => Boolean(membership(roomId, userId)),
         roomMembers,
         blockedEitherWay,
         canSendToRoom,
@@ -1186,10 +1239,11 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
 
 export function startServer({ onListening, onError } = {}) {
   const { publicUrl } = config;
-  const reach = { key: loadServerKey(config.dataDir), home: () => publicUrl ? null : homeAddress(config.port), away: publicUrl, isPublic: Boolean(publicUrl) };
+  const reach = { key: loadServerKey(config.dataDir), home: () => publicUrl ? null : homeAddress(config.port), away: publicUrl, isPublic: Boolean(publicUrl), openToApple: isOpenToApple(config.dataDir) };
   const { server, db } = createApp({ reach });
   const timer = setInterval(() => {
     runRetention(db, config.dataDir);
+    forgetStrangers(db);
   }, 60 * 60 * 1000);
   timer.unref?.();
   if (onError) server.on("error", onError);

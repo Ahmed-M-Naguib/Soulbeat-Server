@@ -15,6 +15,8 @@ import { nextTime } from "../src/repeat.js";
 import { config } from "../src/config.js";
 import { runRetention } from "../src/retention.js";
 
+// Some of these tests are about groups, which a later version may allow.
+config.roomCap = 6;
 let server;
 let base;
 let appleServer;
@@ -549,10 +551,11 @@ test("a block hides one person without freezing a group room", async () => {
     token: bob.payload.session.accessToken,
     body: { code: invite.payload.invite.code },
   });
+  const second = await json(`/v1/rooms/${roomId}/invites`, { method: "POST", token: alice.payload.session.accessToken });
   await json("/v1/invites/accept", {
     method: "POST",
     token: cara.payload.session.accessToken,
-    body: { code: invite.payload.invite.code },
+    body: { code: second.payload.invite.code },
   });
 
   const blocked = await json("/v1/blocks", {

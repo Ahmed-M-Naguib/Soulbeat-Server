@@ -41,6 +41,11 @@ export function loadServerKey(dataDir) {
   return key;
 }
 
+/** `"openToApple": true` in `settings.json` lets people in who have only the address, if Apple says who they are. */
+export function isOpenToApple(dataDir) {
+  try { return JSON.parse(readFileSync(join(dataDir, "settings.json"), "utf8")).openToApple === true; } catch { return false; }
+}
+
 /** This computer's address on the local network. Windows calls its adapters "Ethernet" and "Wi-Fi" or "WLAN". */
 export function homeAddress(port, interfaces = networkInterfaces()) {
   const names = Object.keys(interfaces).filter((name) => /^(en|eth|wl|wi-?fi)/i.test(name)).sort();

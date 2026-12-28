@@ -149,7 +149,7 @@ export function createCalls({ requireMember, canSendToRoom, blockedEitherWay, ap
       if (after === 0 || url.searchParams.get("key") === "1") {
         for (const id of call.people.keys()) if (id !== user.id) for (const picture of PICTURES) call.wantsKey.add(`${id}:${picture}`);
       }
-      const fresh = () => [...call.drawn, call.view, call.still, ...call.video]
+      const fresh = () => !call.people.has(user.id) ? [] : [...call.drawn, call.view, call.still, ...call.video]
         .filter((chunk) => chunk && chunk.seq > after
           // Your own lines come back only when you return to the call.
           && (chunk.userId !== user.id || (after === 0 && !PICTURES.includes(chunk.kind)))
@@ -179,9 +179,9 @@ export function createCalls({ requireMember, canSendToRoom, blockedEitherWay, ap
     return false;
   }
 
-  /** Ends the call for a device whose app is no longer open. */
-  function endFor(userId, device) {
-    for (const [roomId, call] of [...calls]) if (call.people.get(userId)?.device === device) removePerson(roomId, userId);
+  /** Ends the call for a device whose app is no longer open, or is open in the room `except`. */
+  function endFor(userId, device, except = null) {
+    for (const [roomId, call] of [...calls]) if (roomId !== except && call.people.get(userId)?.device === device) removePerson(roomId, userId);
   }
 
   const has = (roomId, userId) => Boolean(calls.get(roomId)?.people.has(userId));

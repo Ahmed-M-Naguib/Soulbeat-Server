@@ -304,9 +304,9 @@ test("safety: a phone that goes silent is noticed, and a practice does not alarm
   assert.equal((await run("POST", "/v1/safety/outside", {}, "b")).topic, topic);
   assert.equal((await run("GET", "/v1/safety/outside", {}, "a")).topic, null);
   await run("POST", "/v1/safety", { practice: true });
-  assert.deepEqual(alarms.splice(0), [{ kind: "practice", topics: [topic], everyone: false }]);
+  assert.deepEqual(alarms.splice(0), [{ kind: "practice", topics: [topic] }]);
   const { item } = await run("POST", "/v1/safety", {});
-  assert.deepEqual(alarms.splice(0), [{ kind: "started", topics: [topic], everyone: true }]);
+  assert.deepEqual(alarms.splice(0), [{ kind: "started", topics: [topic] }]);
   assert.deepEqual(told.splice(0), ["sos.started", "sos.ended", "sos.started"]);
   time += 30_000;
   safety.sweep();
@@ -324,7 +324,7 @@ test("safety: a phone that goes silent is noticed, and a practice does not alarm
   safety.sweep();
   assert.deepEqual(told.splice(0), ["sos.ended"]);
   // Nobody said that all is well, so the message must not sound like it.
-  assert.deepEqual(alarms.splice(0), [{ kind: "unconfirmed", topics: [topic], everyone: false }]);
+  assert.deepEqual(alarms.splice(0), [{ kind: "unconfirmed", topics: [topic] }]);
   const second = (await run("POST", "/v1/safety", {})).item;
   assert.equal((await run("POST", `/v1/safety/${second.id}/end`, { reason: "closed" })).item.confirmed, false);
   const third = (await run("POST", "/v1/safety", {})).item;
@@ -366,15 +366,16 @@ test("news for a closed app goes out without names, not during quiet hours, and 
   assert.ok(count > 100 && count < 180, String(count));
 });
 
-test("a safety alert can also go to other addresses, without saying who", async () => {
+test("a safety alert goes to those who were chosen, without saying who", async () => {
   const folder = mkdtempSync(join(tmpdir(), "soulbeat-alert-"));
   const sent = [];
   const { alert } = createAlerts({ dataDir: folder, pause: async () => {}, send: async (url, options) => { sent.push([url, options]); return { ok: !url.endsWith("/bad") }; } });
+  // An address for all alerts, from older versions, would tell one room about another.
+  writeFileSync(join(folder, "settings.json"), JSON.stringify({ alertUrls: ["https://ntfy.sh/x"] }));
   assert.equal(await alert({ everyone: true }), true);
   assert.equal(sent.length, 0);
-  writeFileSync(join(folder, "settings.json"), JSON.stringify({ alertUrls: ["https://ntfy.sh/x", "file:///etc/passwd"] }));
-  await alert({ everyone: true, topics: ["one"] });
-  assert.deepEqual(sent.map(([url]) => url), ["https://ntfy.sh/one", "https://ntfy.sh/x"]);
+  await alert({ topics: ["one"] });
+  assert.deepEqual(sent.map(([url]) => url), ["https://ntfy.sh/one"]);
   assert.equal(sent[0][1].headers.priority, "urgent");
   sent.length = 0;
   writeFileSync(join(folder, "settings.json"), JSON.stringify({ alertServer: "https://push.example/" }));

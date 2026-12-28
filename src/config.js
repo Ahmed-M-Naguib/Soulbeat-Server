@@ -29,7 +29,9 @@ export const config = {
   ],
   allowedHaptics: ["here", "thinking", "love", "attention", "knock", "hug", "tickle", "breathe"],
   pages: ["us", "feelings", "draw", "media", "talk", "notes", "today", "care", "reminders", "touches", "settings", "mirror", "safety"],
-  roomCap: 6,
+  /** How many people a room can ever have. What they share stays theirs, so a new person needs a new room. */
+  roomCap: 2,
+  joinRateLimit: { windowMs: 60_000, max: 10 },
   // A recorded conversation can be long.
   voiceMaxBytes: 40_000_000,
   stickerMaxBytes: 4_000_000,
@@ -47,7 +49,7 @@ export const config = {
   tuneMaxBytes: 400_000,
   tunesPerRoom: 20,
   sosSegmentMaxBytes: 12_000_000,
-  termsVersion: "2026-12-28.4",
+  termsVersion: "2026-12-28.5",
   /** Accounts that need only a name. "0" is for a server that everyone may use: then people sign in with Apple, and no server key is needed. */
   testAccounts: process.env.TEST_ACCOUNTS !== "0",
   signInRateLimit: { windowMs: 60_000, max: 20 },

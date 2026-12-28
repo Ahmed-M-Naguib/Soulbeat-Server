@@ -46,6 +46,18 @@ The server runs the tunnel itself, so you need no command. It uses the free addr
 
 Keep the token secret. The computer still has to be on.
 
+### Let friends use your server
+
+Normally, everyone needs the server key from your connect code. With an address that stays, you can also let people in who have only the address. Add this to `settings.json` and restart the server:
+
+```json
+{ "openToApple": true }
+```
+
+They enter the address in Soulbeat, or scan a code with it, and sign in with Apple. Accounts with only a name still need the key. Anyone who learns the address can then make an account and use your computer's space, so send it only to people you know. They never get the server key or your home address.
+
+Every pair has a room of its own. A room belongs to two people. Nobody sees anything of another room, not even someone who is in both: no messages, health values, distance, or safety alerts, and not when the other person is there. Nobody new can join a room that two people have already shared. When two people have no room together any more, their health summaries, limits, and permissions for each other are deleted.
+
 ### Make an installer
 
 `npm run build` makes an installer for the system you are on, in the folder `dist`. It has no signature, so macOS and Windows warn at the first start.
@@ -112,13 +124,13 @@ The server notices this without a restart. Keep the key secret: whoever has it c
 
 **The free app [ntfy](https://ntfy.sh)**, if there is no key. Each person turns it on in Soulbeat under Settings, Notifications, and subscribes to the secret name shown there.
 
-The messages pass through the service of ntfy, so they contain no names, words, places, or health values. The one exception is a care alert: it says who it is about, the reading, and the limit, once that person has accepted the terms that explain this. Before that, it only says what kind of alert it is. ntfy.sh takes 250 messages a day from one server. Soulbeat uses at most 180 for everyday news and keeps the rest for safety alerts. To use a notification server of your own, or to tell more addresses about every real alert, add to `settings.json`:
+The messages pass through the service of ntfy, so they contain no names, words, places, or health values. The one exception is a care alert: it says who it is about, the reading, and the limit, once that person has accepted the terms that explain this. Before that, it only says what kind of alert it is. ntfy.sh takes 250 messages a day from one server. Soulbeat uses at most 180 for everyday news and keeps the rest for safety alerts. To use a notification server of your own, add to `settings.json`:
 
 ```json
-{ "alertServer": "https://ntfy.example.org", "alertUrls": ["https://ntfy.sh/choose-a-long-secret-name"] }
+{ "alertServer": "https://ntfy.example.org" }
 ```
 
-Either way, a safety alert comes again until they open it.
+Either way, a safety alert comes again until they open it. With Apple's push, the iPhone also rings like a phone call.
 
 ## Your data
 

@@ -280,3 +280,36 @@ test("quiet mode and an open app keep a call from ringing", async () => {
     assert.equal(pushes.filter((one) => one.kind === "voip").length, rings);
   }
 });
+
+test("a safety alert rings like a call, in quiet times too, until the person hangs up or it ends", async () => {
+  const { call, pair, register, db } = await start({ dataDir: folder() });
+  const { a, b, room } = await pair();
+  const always = { from: 0, until: 0, zone: "UTC" };
+  await register(b, { token: "app", device: "phone", quiet: always });
+  await register(b, { token: "bell", device: "phone", kind: "calls", rings: ["sos"], quiet: always });
+  await call("/v1/safety/contacts", { method: "PUT", token: a.token, body: { viewers: [b.id] } });
+  const go = async (practice) => {
+    pushes.length = 0;
+    const { item } = await call("/v1/safety", { method: "POST", token: a.token, body: { practice } });
+    await wait(200);
+    return item.id;
+  };
+  const bells = () => pushes.filter((one) => one.kind === "voip");
+
+  // Live voice was not asked for, and a practice respects quiet times.
+  await call(`/v1/rooms/${room}/live/join`, { method: "POST", token: a.token, body: {} });
+  await call(`/v1/safety/${await go(true)}/end`, { method: "POST", token: a.token, body: {} });
+  assert.equal(bells().length, 0);
+
+  const sos = await go(false);
+  const { room: where, from, name, call: kind, sos: about, practice } = bells()[0];
+  assert.deepEqual([bells().length, where, from, name, kind, about, practice], [1, room, a.id, "Ann", "sos", sos, undefined]);
+  assert.ok(pushes.some((one) => one.token === "app" && one.kind === "alert"), "the notification comes as well");
+  assert.equal((await call(`/v1/safety/${sos}/declined`, { method: "POST", token: b.token, body: {} })).status, 200);
+  await call(`/v1/safety/${sos}/end`, { method: "POST", token: a.token, body: {} });
+
+  // Someone who records for their own safety stays silent.
+  db.prepare("INSERT INTO sos (id, user_id, viewers, practice, started_at, last_at) VALUES ('own', ?, '[]', 0, ?, ?)").run(b.id, Date.now(), Date.now());
+  await go(false);
+  assert.equal(bells().length, 0);
+});

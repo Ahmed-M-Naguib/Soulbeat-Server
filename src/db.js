@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { prepareRooms, rememberSounds } from "./apart.js";
 import { config } from "./config.js";
 import { openVault, readThrough, sealDatabase } from "./vault.js";
 
@@ -374,10 +375,12 @@ export function openDatabase(dataDir = config.dataDir) {
     ["users", "terms_version", "TEXT"], ["users", "terms_at", "INTEGER"], ["users", "apple_grant", "TEXT"],
     ["devices", "kind", "TEXT NOT NULL DEFAULT 'app'"], ["devices", "device", "TEXT"], ["devices", "quiet", "TEXT"], ["devices", "sound", "TEXT"], ["devices", "rings", "TEXT"],
     ["devices", "sandbox", "INTEGER"], ["devices", "reached_at", "INTEGER"],
+    ["memberships", "seen_at", "INTEGER"], ["sos", "room_id", "TEXT"], ["sos_contacts", "room_id", "TEXT"],
   ]) {
     if (!db.prepare(`PRAGMA table_info(${table})`).all().some((column) => column.name === name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
   }
   db.exec("CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id); CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);");
+  const isFirst = prepareRooms(db);
   sealDatabase(db, vault);
   // Voice messages know their whole path. After the folder moved to another place or computer, it is a different one.
   const voices = join(dataDir, "voice");
@@ -389,5 +392,6 @@ export function openDatabase(dataDir = config.dataDir) {
   for (const folder of ["voice", "media", "stickers"]) vault.sealFiles(join(dataDir, folder));
   readThrough(db, vault);
   db.vault = vault;
+  if (isFirst) rememberSounds(db);
   return db;
 }

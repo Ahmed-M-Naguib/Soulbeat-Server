@@ -74,7 +74,9 @@ export function createStickers({ db, now, dataDir, allow, requireMember, canSend
     const match = path.match(/^\/v1\/sounds\/([^/]+)$/);
     if (method !== "GET" || !match) return false;
     const sound = findSound(match[1]);
-    const mayHear = sound && (sound.owner_id === user.id || (sharedRoom(user.id, sound.owner_id) && !blockedEitherWay(user.id, sound.owner_id)));
+    // Only where it was sent. The same words can be in the circle for someone in another room.
+    const mayHear = sound && (sound.owner_id === user.id || (!blockedEitherWay(user.id, sound.owner_id)
+      && db.prepare("SELECT room_id FROM sound_rooms WHERE sound_id = ?").all(sound.id).some((row) => sharedRoom(user.id, sound.owner_id, row.room_id))));
     try {
       if (!mayHear) throw new Error("not for this person");
       const data = db.vault.readFile(soundFile(sound.id));
@@ -115,6 +117,7 @@ export function createStickers({ db, now, dataDir, allow, requireMember, canSend
           sendError(res, 400, "invalid_message", "Add a picture or a few words first.");
           return true;
         }
+        if (message.voice) db.prepare("INSERT OR IGNORE INTO sound_rooms (sound_id, room_id) VALUES (?, ?)").run(message.voice, roomId);
         send(res, 201, { event: appendEvent(roomId, user.id, "message", message) });
         return true;
       }
@@ -181,7 +184,8 @@ export function createStickers({ db, now, dataDir, allow, requireMember, canSend
       }
       const row = db.prepare("SELECT places FROM circles WHERE user_id = ?").get(user.id);
       const places = row ? JSON.parse(row.places) : [];
-      const usable = (place) => place && (!place.art?.startsWith("sticker:") || find(place.art.slice(8)));
+      const roomIds = rooms(user.id);
+      const usable = (place) => place && (!place.art?.startsWith("sticker:") || roomIds.includes(find(place.art.slice(8))?.room_id));
       send(res, 200, { places: Array.from({ length: 8 }, (_, index) => (usable(places[index]) ? places[index] : null)) });
       return true;
     }
