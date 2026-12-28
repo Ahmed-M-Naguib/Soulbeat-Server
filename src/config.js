@@ -13,6 +13,8 @@ export const config = {
   // How long a closed connection may stay away before the person counts as gone.
   goneAfterMs: 2_500,
   repollGraceMs: 6_000,
+  // Live voice and video wait longer: phones often change networks while someone speaks.
+  liveGraceMs: 20_000,
   focusMaxMs: 12 * 60 * 60 * 1000,
   pollTimeoutMs: 25_000,
   reactionRateLimit: { windowMs: 10_000, max: 8 },

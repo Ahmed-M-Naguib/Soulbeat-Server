@@ -11,7 +11,7 @@ import { createBody } from "./body.js";
 import { createCalls } from "./calls.js";
 import { createCare } from "./care.js";
 import { createDrawings, forgetLines } from "./drawings.js";
-import { createFeatureState, endLiveFor, grantedMetrics, handleFeatures, partFrom } from "./features.js";
+import { awayFromLive, createFeatureState, endLiveFor, endSilentLive, grantedMetrics, handleFeatures, partFrom } from "./features.js";
 import { createAlerts } from "./alerts.js";
 import { createNews } from "./news.js";
 import { createMedia } from "./media.js";
@@ -214,6 +214,11 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
     return Boolean(place?.active) && now() - place.at <= config.presenceTimeoutSec * 1000;
   }
 
+  /** Whether nothing has come from the device of someone in live voice or video for too long. */
+  function isSilent({ userId, device, seenAt }) {
+    return Boolean(device) && now() - Math.max(seenAt, whereabouts.get(userId)?.get(device)?.at || 0) > config.liveGraceMs;
+  }
+
   /** Tells the person's rooms at once when they arrive, leave, or change page. Not stored. */
   function publishPresence(userId) {
     const told = lastPresence.get(userId) || new Map();
@@ -259,8 +264,9 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
 
   function deviceGone(userId, device, place) {
     place.active = false;
-    endLiveFor(featureState, userId, device, appendEvent);
-    calls.endFor(userId, device);
+    // The connection may come back in a moment, so a conversation ends only after `liveGraceMs`.
+    awayFromLive(featureState, userId, device);
+    calls.awayFor(userId, device);
     if (!currentPlace(userId)) db.prepare("UPDATE presence SET app_state = 'inactive' WHERE user_id = ?").run(userId);
     publishPresence(userId);
   }
@@ -268,6 +274,8 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
   // Someone who just stops answering is announced too, not only noticed on the next look.
   const sweep = setInterval(() => {
     for (const [userId, told] of lastPresence) if ([...told.values()].some((summary) => summary.startsWith("online"))) publishPresence(userId);
+    endSilentLive(featureState, isSilent, appendEvent);
+    calls.endSilent();
   }, 5_000);
   sweep.unref();
   const nearSweep = setInterval(() => nearness.sweep(), 30_000);
@@ -464,7 +472,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
   const receipts = createReceipts({ ...shared, publishTo });
   const nearness = createNearness({ ...shared, publishTo, allow, sharedRoom: (a, b) => sharedRoom(db, a, b) });
   const media = createMedia({ ...shared, dataDir: resolvedDataDir, allow });
-  const calls = createCalls({ ...shared, deviceIsActive });
+  const calls = createCalls({ ...shared, isSilent });
   const safety = createSafety({ ...shared, dataDir: resolvedDataDir, allow, publishTo, sharedRoom: (a, b, roomId) => sharedRoom(db, a, b, roomId), alerts,
     // A call is the fastest way to be noticed. The notification comes as well, because a Focus can hold back a call.
     ring(viewer, sos, room) {
@@ -517,7 +525,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
 
       // The address itself is the key, because the system's video player cannot send one.
       if (path.startsWith("/v1/safety-stream/")) {
-        safety.stream(res, method, path);
+        safety.stream(req, res, method, path);
         return;
       }
 
@@ -1220,7 +1228,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
         allow,
         now,
         dataDir: resolvedDataDir,
-        deviceIsActive,
+        isSilent,
         voiceMuted,
         push,
       });

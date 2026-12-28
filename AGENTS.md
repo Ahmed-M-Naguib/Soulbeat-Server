@@ -16,6 +16,8 @@ This repository may be shared with everyone. Never put anything into it that bel
 
 Connections, rate limits, live voice, and live video are in memory, so they assume one process.
 
+Live voice and video outlast a lost connection: presence ends after `goneAfterMs`, a conversation only after `liveGraceMs` without any sign of the device. A goodbye ends both at once. Pictures wait at most 1.2 seconds for a slow phone and then go on from a complete one, because waiting video holds up the voice. The answer to the camera is held back meanwhile, so that its app sends less. `test/live.test.js` checks this.
+
 The schema is in `db.js`. A new column in an existing table also needs an entry in its list of added columns.
 
 ## Rules that must hold

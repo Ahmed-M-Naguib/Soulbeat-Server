@@ -1,6 +1,7 @@
 import { randomBytes } from "node:crypto";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
+import { gzipSync } from "node:zlib";
 import { config } from "./config.js";
 import { readBody, readJson, send, sendError } from "./http.js";
 import { id } from "./ids.js";
@@ -305,7 +306,7 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
   }
 
   /** Playlists and pieces for the player: /v1/safety-stream/<ticket>/<track>.m3u8, /<track>/<seq>.m4s, /<track>.mp4 */
-  function stream(res, method, path) {
+  function stream(req, res, method, path) {
     const match = path.match(/^\/v1\/safety-stream\/([\w-]+)\/(front|back|mic)(?:\.(m3u8|mp4)|\/(\d+)\.m4s)$/);
     const ticket = match && tickets.get(match[1]);
     const sos = ticket && ticket.until > now() ? find(ticket.sosId) : null;
@@ -329,7 +330,8 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
       for (const row of film) { try { res.write(vault.readFile(file(sos.id, track, row.seq))); } catch { /* missing */ } }
       return void res.end();
     }
-    const longest = Math.max(1, ...rows.map((row) => Math.ceil(row.ms / 1000)));
+    // To the nearest second, as HLS wants it. Players stay three times this far behind, so a piece of 1.03 seconds must not count as 2.
+    const longest = Math.max(1, ...rows.map((row) => Math.round(row.ms / 1000)));
     const lines = ["#EXTM3U", "#EXT-X-VERSION:7", `#EXT-X-TARGETDURATION:${longest}`, "#EXT-X-MEDIA-SEQUENCE:0", "#EXT-X-PLAYLIST-TYPE:EVENT"];
     let films = 0;
     for (const row of rows) {
@@ -340,8 +342,11 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
       } else if (films) lines.push(`#EXTINF:${(row.ms / 1000).toFixed(3)},`, `${track}/${row.seq}.m4s`);
     }
     if (sos.ended_at) lines.push("#EXT-X-ENDLIST");
-    res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store" });
-    res.end(`${lines.join("\n")}\n`);
+    const list = `${lines.join("\n")}\n`;
+    // The player fetches the whole list again every second, and it grows as long as the recording goes on.
+    const packed = /\bgzip\b/.test(req.headers["accept-encoding"] || "");
+    res.writeHead(200, { "content-type": "application/vnd.apple.mpegurl", "cache-control": "no-store", vary: "accept-encoding", ...(packed && { "content-encoding": "gzip" }) });
+    res.end(packed ? gzipSync(list) : list);
   }
 
   function remove(sosId) {

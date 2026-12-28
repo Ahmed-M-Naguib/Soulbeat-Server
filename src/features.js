@@ -30,7 +30,7 @@ function liveRoom(state, roomId) {
 }
 
 export async function handleFeatures(ctx) {
-  const { req, res, method, path, url, user, db, state, appendEvent, requireMember, roomMembers, blockedEitherWay, canSendToRoom, allow, now, dataDir, deviceIsActive, voiceMuted, push, care, publishTo, notes, drawings, calls, isMember } = ctx;
+  const { req, res, method, path, url, user, db, state, appendEvent, requireMember, roomMembers, blockedEitherWay, canSendToRoom, allow, now, dataDir, isSilent, voiceMuted, push, care, publishTo, notes, drawings, calls, isMember } = ctx;
 
   if (await notes(ctx) || await drawings.handle(ctx)) return true;
 
@@ -241,8 +241,15 @@ export async function handleFeatures(ctx) {
       return true;
     }
 
+    if (rest === "/live" || rest.startsWith("/live/")) {
+      endSilentLive(state, isSilent, appendEvent);
+      // Speaking and listening show that the device is there, whatever its other connections do.
+      const mine = state.live.get(roomId)?.participants.get(user.id);
+      if (mine && rest.startsWith("/live/chunk")) Object.assign(mine, { seenAt: now(), away: false });
+    }
+
     /** Who is live, and whom this person does not want to hear. */
-    const shownLive = (live) => ({ ...publicLive(live, deviceIsActive), muted: roomMembers(roomId).map((member) => member.id).filter((memberId) => voiceMuted(user.id, memberId)) });
+    const shownLive = (live) => ({ ...publicLive(live), muted: roomMembers(roomId).map((member) => member.id).filter((memberId) => voiceMuted(user.id, memberId)) });
 
     if (method === "GET" && rest === "/live") {
       const live = liveRoom(state, roomId);
@@ -254,7 +261,7 @@ export async function handleFeatures(ctx) {
       const body = await readJson(req);
       const live = liveRoom(state, roomId);
       // Like a walkie-talkie: a mute is for one conversation. A new one starts with everyone heard, and who talks also listens.
-      const isNew = publicLive(live, deviceIsActive).participants.every((person) => person.userId === user.id);
+      const isNew = [...live.participants.values()].every((person) => person.userId === user.id || person.away);
       const unmute = db.prepare("DELETE FROM voice_mutes WHERE user_id = ? AND muted_id = ?");
       for (const member of roomMembers(roomId)) {
         unmute.run(user.id, member.id);
@@ -266,6 +273,7 @@ export async function handleFeatures(ctx) {
         micMuted: Boolean(body.micMuted),
         listenMuted: Boolean(body.listenMuted),
         joinedAt: now(),
+        seenAt: now(),
         device: String(body.device || "").slice(0, 64) || null,
       });
       // A live video brings its own message.
@@ -321,8 +329,10 @@ export async function handleFeatures(ctx) {
     }
 
     if (method === "GET" && rest === "/live/chunks") {
-      const after = Number(url.searchParams.get("after") || 0);
       const live = liveRoom(state, roomId);
+      const asked = Number(url.searchParams.get("after") || 0);
+      // The numbers start again with the server. Someone who listened before that is ahead of them.
+      const after = asked < live.nextSeq ? asked : 0;
       const fresh = () => !isMember(roomId, user.id) ? [] : live.chunks.filter((chunk) => chunk.seq > after
         && chunk.userId !== user.id
         && now() - chunk.createdAt < LIVE_CHUNK_MAX_AGE_MS
@@ -744,16 +754,23 @@ export function endLiveFor(state, userId, device, appendEvent, except = null) {
   }
 }
 
-function publicLive(live, deviceIsActive) {
-  for (const [userId, participant] of live.participants) {
-    // An app that closed without saying goodbye does not stay live.
-    if (participant.device && Date.now() - participant.joinedAt > 45_000 && !deviceIsActive(userId, participant.device)) {
-      live.participants.delete(userId);
-    }
+/** The connection of a device broke off. The person stays in the conversation, but does not keep a new one from ringing. */
+export function awayFromLive(state, userId, device) {
+  for (const live of state.live.values()) {
+    const participant = live.participants.get(userId);
+    if (participant?.device === device) participant.away = true;
   }
-  return {
-    participants: [...live.participants.values()],
-  };
+}
+
+/** An app that closed without saying goodbye does not stay live. */
+export function endSilentLive(state, isSilent, appendEvent) {
+  for (const live of state.live.values()) {
+    for (const person of [...live.participants.values()]) if (isSilent(person)) endLiveFor(state, person.userId, person.device, appendEvent);
+  }
+}
+
+function publicLive(live) {
+  return { participants: [...live.participants.values()].map(({ seenAt, away, ...shown }) => shown) };
 }
 
 export function grantedMetrics(db, ownerId, partnerId) {
