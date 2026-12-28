@@ -1,10 +1,8 @@
 export function send(res, status, body, headers = {}) {
   const payload = body === undefined ? "" : JSON.stringify(body);
-  res.writeHead(status, {
-    "content-type": "application/json; charset=utf-8",
-    "cache-control": "no-store",
-    ...headers,
-  });
+  const all = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", ...headers };
+  res.keepAnswer?.(status, all, payload);
+  res.writeHead(status, all);
   res.end(payload);
 }
 

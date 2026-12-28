@@ -2,7 +2,7 @@ import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { config } from "./config.js";
 import { startServer } from "./app.js";
-import { openTunnel } from "./tunnel.js";
+import { keepReachable, ownTunnel } from "./tunnel.js";
 
 // The tray app reads these lines to show its status.
 const managed = process.env.SOULBEAT_MANAGED === "1";
@@ -32,8 +32,9 @@ startServer({
     noteAddress(reach.away);
     if (config.publicUrl) return report({ tunnel: "ready", away: config.publicUrl });
     if (process.env.TUNNEL !== "1") return;
-    tunnel = openTunnel({
+    tunnel = keepReachable({
       port: config.port,
+      own: ownTunnel(config.dataDir),
       onChange({ state, url, message }) {
         reach.away = url;
         noteAddress(url);

@@ -42,7 +42,14 @@ export const config = {
   videoPartMaxBytes: 12_000_000,
   videoMaxBytes: 1_500_000_000,
   soundMaxMs: 15_500,
+  // Sounds for notifications: 1.5 seconds, and a little room for rounding.
+  tuneMaxMs: 1_550,
+  tuneMaxBytes: 400_000,
+  tunesPerRoom: 20,
   sosSegmentMaxBytes: 12_000_000,
-  termsVersion: "2026-12-28",
+  termsVersion: "2026-12-28.4",
+  /** Accounts that need only a name. "0" is for a server that everyone may use: then people sign in with Apple, and no server key is needed. */
+  testAccounts: process.env.TEST_ACCOUNTS !== "0",
+  signInRateLimit: { windowMs: 60_000, max: 20 },
   appleAudiences: ["app.soulbeat.phone", "app.soulbeat.phone.watchapp"],
 };

@@ -8,6 +8,8 @@ import { id } from "./ids.js";
 import { imageType } from "./stickers.js";
 
 const MOST_MARKS = 1_500;
+/** Touches during a filmed video call, which can be long. */
+const MOST_FELT = 8_000;
 const MOST_POINTS = 30_000;
 const PARCEL = "application/x-soulbeat-parcel";
 
@@ -42,9 +44,9 @@ export function createMedia({ db, now, dataDir, allow, requireMember, canSendToR
    * What was drawn on a picture, in the order and the time it was made, so it can be drawn again on the other side.
    * Undefined when something in it is wrong.
    */
-  function readMarks(value, roomId) {
+  function readMarks(value, roomId, most = MOST_MARKS) {
     if (value == null || (Array.isArray(value) && !value.length)) return null;
-    if (!Array.isArray(value) || value.length > MOST_MARKS) return undefined;
+    if (!Array.isArray(value) || value.length > most) return undefined;
     const number = (input, low, high) => Math.min(high, Math.max(low, Number(input) || 0));
     let points = 0;
     const marks = value.map((mark) => {
@@ -56,10 +58,13 @@ export function createMedia({ db, now, dataDir, allow, requireMember, canSendToR
       }
       // Where the voice begins, when someone spoke while drawing.
       if (mark?.kind === "voice") return { kind: "voice", at };
+      // A named touch or a tap during a filmed video call.
+      if (mark?.kind === "feel" && config.allowedHaptics.includes(mark.phase)) return { kind: "feel", at, phase: mark.phase };
+      if (mark?.kind === "tap") return { kind: "tap", at, force: number(mark.force, 0, 3) };
       if (mark?.kind === "sticker") {
         const art = String(mark.art || "");
         const known = art.startsWith("sticker:") ? db.prepare("SELECT 1 FROM stickers WHERE id = ? AND room_id = ?").get(art.slice(8), roomId) : art.startsWith("feeling:") ? /^feeling:[a-z]{1,20}$/.test(art) : art && art.length <= 16;
-        return known ? { kind: "sticker", at, art, x: number(mark.x, 0, 1), y: number(mark.y, 0, 1), size: number(mark.size, 0.03, 1.5), turn: number(mark.turn, -7, 7) } : null;
+        return known ? { kind: "sticker", at, art, x: number(mark.x, 0, 1), y: number(mark.y, 0, 1), size: number(mark.size, 0.02, 1.5), turn: number(mark.turn, -7, 7) } : null;
       }
       if (mark?.kind === "touch" && ["tap", "press", "hold", "drag", "flick", "tickle"].includes(mark.gesture) && ["begin", "move", "end"].includes(mark.phase)) {
         return { kind: "touch", at, gesture: mark.gesture, phase: mark.phase, x: number(mark.x, 0, 1), y: number(mark.y, 0, 1), force: number(mark.force, 0, 1) };
@@ -120,6 +125,9 @@ export function createMedia({ db, now, dataDir, allow, requireMember, canSendToR
           return true;
         }
         vault.writeFile(path(uploadId, "poster"), data);
+      } else if (part === "marks") {
+        // What was felt during the call. A film without it is better than no film.
+        try { upload.item.marks = readMarks(JSON.parse(data.toString("utf8")), roomId, MOST_FELT) ?? null; } catch { /* not readable */ }
       } else if (Number(part) === upload.next) {
         upload.bytes += data.length;
         if (upload.bytes > config.videoMaxBytes) {
@@ -240,7 +248,8 @@ export function createMedia({ db, now, dataDir, allow, requireMember, canSendToR
       return true;
     }
     if (method === "DELETE" && !part) {
-      if (item.author_id !== user.id) {
+      // A film shows both people, so both can delete it.
+      if (item.author_id !== user.id && !isVideo(item)) {
         sendError(res, 403, "forbidden", "Only the person who sent this can delete it.");
         return true;
       }

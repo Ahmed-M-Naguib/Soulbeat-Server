@@ -95,6 +95,27 @@ export function createNotes({ db, now, requireMember, canSendToRoom, blockedEith
       const archivedAt = body.archived == null ? note.archived_at : body.archived ? note.archived_at || now() : null;
       db.prepare("UPDATE notes SET title = ?, body = ?, archived_at = ? WHERE id = ?").run(db.seal(title), db.seal(text), archivedAt, note.id);
       // To use a shopping list again next week.
+      if (body.as === "list" && text.trim()) {
+        const all = lines([text]);
+        if (items(note.id).length + all.length > MAX_ITEMS) {
+          sendError(res, 409, "too_many_items", `A list can have up to ${MAX_ITEMS} entries.`);
+          return true;
+        }
+        const old = new Set(items(note.id).map((item) => item.id));
+        addItems(note.id, all.map((line) => line.replace(/^[-*•✓]\s+/, "") || line));
+        const ticked = items(note.id).filter((item) => !old.has(item.id)).filter((_, index) => all[index].startsWith("✓ "));
+        for (const item of ticked) db.prepare("UPDATE note_items SET done_at = ?, done_by = ? WHERE id = ?").run(now(), user.id, item.id);
+        db.prepare("UPDATE notes SET body = ? WHERE id = ?").run(db.seal(""), note.id);
+      } else if (body.as === "text") {
+        // What is ticked off keeps its mark, so that nothing gets lost on the way.
+        const all = [text.trim(), ...items(note.id).map((item) => `${item.done_at == null ? "-" : "✓"} ${item.text}`)].filter(Boolean).join("\n");
+        if (all.length > 10_000) {
+          sendError(res, 409, "too_long", "The list is too long for one text.");
+          return true;
+        }
+        db.prepare("UPDATE notes SET body = ? WHERE id = ?").run(db.seal(all), note.id);
+        db.prepare("DELETE FROM note_items WHERE note_id = ?").run(note.id);
+      }
       if (body.untick) db.prepare("UPDATE note_items SET done_at = NULL, done_by = NULL WHERE note_id = ?").run(note.id);
     } else if (onItems && !match[2] && method === "POST") {
       const texts = lines(body.items);

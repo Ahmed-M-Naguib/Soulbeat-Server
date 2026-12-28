@@ -12,10 +12,12 @@ export function isRemote(req) {
   return Boolean(req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"]);
 }
 
-/** The caller's address. Forwarded headers count only when the tunnel on this computer added them. */
+/** The caller's address. Forwarded headers count only when the tunnel or a proxy on this computer added them. */
 export function clientAddress(req) {
   const socket = req.socket.remoteAddress || "unknown";
-  return (isLoopback(socket) && String(req.headers["cf-connecting-ip"] || "")) || socket;
+  if (!isLoopback(socket)) return socket;
+  // A proxy adds the address it saw at the end. What stands before it can be made up.
+  return String(req.headers["cf-connecting-ip"] || "") || String(req.headers["x-forwarded-for"] || "").split(",").at(-1).trim() || socket;
 }
 
 export function hasServerKey(req, key) {

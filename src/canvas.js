@@ -79,10 +79,10 @@ export function reduceCanvas(events, base = { strokes: [], stamps: [] }) {
         emoji: payload.emoji || "♥",
         x: clamp(payload.x, 0, 1, 0.5),
         y: clamp(payload.y, 0, 1, 0.5),
-        scale: clamp(payload.scale, 0.4, 3.2, 1),
+        scale: clamp(payload.scale, 0.12, 4, 1),
         rotation: clamp(payload.rotation, -Math.PI * 4, Math.PI * 4, 0),
-        stretchX: clamp(payload.stretchX, 0.4, 2.6, 1),
-        stretchY: clamp(payload.stretchY, 0.4, 2.6, 1),
+        stretchX: clamp(payload.stretchX, 0.3, 3, 1),
+        stretchY: clamp(payload.stretchY, 0.3, 3, 1),
         order: order++,
         hidden: false,
       });
@@ -93,10 +93,10 @@ export function reduceCanvas(events, base = { strokes: [], stamps: [] }) {
       if (stamp && stamp.authorId === authorId && !stamp.hidden) {
         if (payload.x != null) stamp.x = clamp(payload.x, 0, 1, stamp.x);
         if (payload.y != null) stamp.y = clamp(payload.y, 0, 1, stamp.y);
-        if (payload.scale != null) stamp.scale = clamp(payload.scale, 0.4, 3.2, stamp.scale);
+        if (payload.scale != null) stamp.scale = clamp(payload.scale, 0.12, 4, stamp.scale);
         if (payload.rotation != null) stamp.rotation = clamp(payload.rotation, -Math.PI * 4, Math.PI * 4, stamp.rotation);
-        if (payload.stretchX != null) stamp.stretchX = clamp(payload.stretchX, 0.4, 2.6, stamp.stretchX);
-        if (payload.stretchY != null) stamp.stretchY = clamp(payload.stretchY, 0.4, 2.6, stamp.stretchY);
+        if (payload.stretchX != null) stamp.stretchX = clamp(payload.stretchX, 0.3, 3, stamp.stretchX);
+        if (payload.stretchY != null) stamp.stretchY = clamp(payload.stretchY, 0.3, 3, stamp.stretchY);
       }
     } else if (event.type === "stamp.erase") {
       erase("stamp", stamps.get(payload.stampId), event);

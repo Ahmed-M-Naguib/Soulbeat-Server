@@ -9,7 +9,7 @@ You can run it as an app with an icon in the menu bar or system tray, or without
 You need [Node.js](https://nodejs.org) 24 or newer and Git.
 
 ```bash
-git clone <address of this repository> soulbeat-server
+git clone https://github.com/Ahmed-M-Naguib/Soulbeat-Server.git soulbeat-server
 cd soulbeat-server
 npm install
 npm run app
@@ -35,6 +35,16 @@ The app opens a free [Cloudflare tunnel](https://developers.cloudflare.com/cloud
 Then choose **Stop Server** and **Start Server** once. The menu says "Reachable from anywhere" when it works.
 
 The address of a free tunnel is new after every start. Phones learn it by themselves when Soulbeat is opened at home. A phone that is away at that moment needs the code or link again. For an address that stays, see [Your own domain](#your-own-domain).
+
+**An address that stays**, if you own a domain at Cloudflare:
+
+1. In the [Cloudflare dashboard](https://one.dash.cloudflare.com/), open Networks, Tunnels, and create a tunnel of the type Cloudflared. Copy its token.
+2. Add a public hostname to it, such as `home.example.com`, with the service `http://localhost:8787`.
+3. Add both to `settings.json` in the data folder and restart the server: `{ "tunnelUrl": "https://home.example.com", "tunnelToken": "…" }`
+
+The server runs the tunnel itself, so you need no command. It uses the free address until yours works, and then changes over by itself.
+
+Keep the token secret. The computer still has to be on.
 
 ### Make an installer
 
@@ -86,16 +96,29 @@ Allow request bodies of at least 20 MB, and do not let the proxy hold back or cu
 | `DATA_DIR` | Folder for all data | see below |
 | `TUNNEL` | `1` opens the free tunnel. The tray app always does | off |
 | `PUBLIC_URL` | Your own HTTPS address, instead of the tunnel | none |
+| `TEST_ACCOUNTS` | `0` for a public server: everyone signs in with Apple, and no server key is needed | on |
 
-### Being told about a safety alert
+### Notifications for a closed app
 
-When someone presses the safety button, an open Soulbeat app shows it at once. A closed app may hear about it late. The server can therefore also call an address of your choice, such as a topic of the free app [ntfy](https://ntfy.sh). Create `settings.json` in the data folder:
+An open Soulbeat app shows everything at once. A closed one is told by a notification, within seconds. There are two ways.
+
+**Apple's push**, if you build the apps yourself with a paid Apple Developer account:
+
+1. On [developer.apple.com](https://developer.apple.com/account/resources/authkeys/list), create a key with **Apple Push Notifications service (APNs)** for Sandbox and Production, and with **Sign in with Apple** for the main app ID. Apple lets you download it only once.
+2. Put the file `AuthKey_XXXXXXXXXX.p8` into the data folder, without changing its name.
+3. Create `settings.json` in the same folder with your team ID, or add it there: `{ "appleTeam": "XXXXXXXXXX" }`
+
+The server notices this without a restart. Keep the key secret: whoever has it can send notifications to your apps. Apple learns the sender's name and what kind of thing happened. The devices get words, pictures, and readings from this server.
+
+**The free app [ntfy](https://ntfy.sh)**, if there is no key. Each person turns it on in Soulbeat under Settings, Notifications, and subscribes to the secret name shown there.
+
+The messages pass through the service of ntfy, so they contain no names, words, places, or health values. The one exception is a care alert: it says who it is about, the reading, and the limit, once that person has accepted the terms that explain this. Before that, it only says what kind of alert it is. ntfy.sh takes 250 messages a day from one server. Soulbeat uses at most 180 for everyday news and keeps the rest for safety alerts. To use a notification server of your own, or to tell more addresses about every real alert, add to `settings.json`:
 
 ```json
-{ "alertUrls": ["https://ntfy.sh/choose-a-long-secret-name"] }
+{ "alertServer": "https://ntfy.example.org", "alertUrls": ["https://ntfy.sh/choose-a-long-secret-name"] }
 ```
 
-Subscribe to the same name in the ntfy app. The message says only that there is an alert, not who or where.
+Either way, a safety alert comes again until they open it.
 
 ## Your data
 

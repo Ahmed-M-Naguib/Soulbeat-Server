@@ -1,3 +1,4 @@
+import { quietText } from "./quiet.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { config } from "./config.js";
@@ -27,7 +28,7 @@ function liveRoom(state, roomId) {
 }
 
 export async function handleFeatures(ctx) {
-  const { req, res, method, path, url, user, db, state, appendEvent, requireMember, roomMembers, blockedEitherWay, canSendToRoom, allow, now, dataDir, deviceIsActive, voiceMuted, pushEnabled, care, publishTo, notes, drawings, calls } = ctx;
+  const { req, res, method, path, url, user, db, state, appendEvent, requireMember, roomMembers, blockedEitherWay, canSendToRoom, allow, now, dataDir, deviceIsActive, voiceMuted, push, care, publishTo, notes, drawings, calls } = ctx;
 
   if (await notes(ctx) || await drawings.handle(ctx)) return true;
 
@@ -235,15 +236,25 @@ export async function handleFeatures(ctx) {
       return true;
     }
 
+    /** Who is live, and whom this person does not want to hear. */
+    const shownLive = (live) => ({ ...publicLive(live, deviceIsActive), muted: roomMembers(roomId).map((member) => member.id).filter((memberId) => voiceMuted(user.id, memberId)) });
+
     if (method === "GET" && rest === "/live") {
       const live = liveRoom(state, roomId);
-      send(res, 200, { live: publicLive(live, deviceIsActive) });
+      send(res, 200, { live: shownLive(live) });
       return true;
     }
 
     if (method === "POST" && rest === "/live/join") {
       const body = await readJson(req);
       const live = liveRoom(state, roomId);
+      // Like a walkie-talkie: a mute is for one conversation. A new one starts with everyone heard, and who talks also listens.
+      const isNew = publicLive(live, deviceIsActive).participants.every((person) => person.userId === user.id);
+      const unmute = db.prepare("DELETE FROM voice_mutes WHERE user_id = ? AND muted_id = ?");
+      for (const member of roomMembers(roomId)) {
+        unmute.run(user.id, member.id);
+        if (isNew) unmute.run(member.id, user.id);
+      }
       live.participants.set(user.id, {
         userId: user.id,
         displayName: user.display_name,
@@ -253,8 +264,8 @@ export async function handleFeatures(ctx) {
         device: String(body.device || "").slice(0, 64) || null,
       });
       // A live video brings its own message.
-      appendEvent(roomId, user.id, "live.joined", { userId: user.id, video: calls.has(roomId, user.id) || undefined });
-      send(res, 200, { live: publicLive(live, deviceIsActive) });
+      appendEvent(roomId, user.id, "live.joined", { userId: user.id, video: calls.has(roomId, user.id) || undefined, starts: isNew || undefined });
+      send(res, 200, { live: shownLive(live) });
       return true;
     }
 
@@ -262,7 +273,7 @@ export async function handleFeatures(ctx) {
       const live = liveRoom(state, roomId);
       live.participants.delete(user.id);
       appendEvent(roomId, user.id, "live.left", { userId: user.id });
-      send(res, 200, { live: publicLive(live, deviceIsActive) });
+      send(res, 200, { live: shownLive(live) });
       return true;
     }
 
@@ -284,7 +295,7 @@ export async function handleFeatures(ctx) {
         micMuted: String(current.micMuted),
         listenMuted: String(current.listenMuted),
       });
-      send(res, 200, { live: publicLive(live, deviceIsActive) });
+      send(res, 200, { live: shownLive(live) });
       return true;
     }
 
@@ -553,20 +564,46 @@ export async function handleFeatures(ctx) {
     return true;
   }
 
+  if (method === "POST" && path === "/v1/devices/test") {
+    if (!allow(`push-test:${user.id}`, { windowMs: 60_000, max: 5 })) {
+      sendError(res, 429, "rate_limited", "Wait a minute and try again.");
+      return true;
+    }
+    // Asked for by the person, so it comes in quiet times too.
+    const { delivered, reason } = await push.notify(user.id, { title: "Soulbeat", body: "This is how news arrives, also while Soulbeat is closed.", loud: true, type: "test" });
+    send(res, 200, { ok: delivered, reason });
+    return true;
+  }
+
+  if (method === "DELETE" && path === "/v1/devices") {
+    const { token } = await readJson(req);
+    db.prepare("DELETE FROM devices WHERE token = ? AND user_id = ?").run(String(token || ""), user.id);
+    send(res, 200, { ok: true });
+    return true;
+  }
+
   if (method === "POST" && path === "/v1/devices") {
     const body = await readJson(req);
     const token = String(body.token || "").trim();
     const platform = body.platform === "watch" ? "watch" : "ios";
-    if (!token) {
+    const kind = ["widgets", "calls"].includes(body.kind) ? body.kind : "app", device = String(body.device || "").slice(0, 64) || null;
+    // Only the name of a file on the device. The sound itself never comes here.
+    const sound = /^[\w-]{1,60}\.(caf|wav)$/.test(body.sound) ? body.sound : null;
+    // What may ring like a phone call there. Nothing does until the person turns it on.
+    const rings = kind === "calls" ? ["live", "video"].filter((what) => Array.isArray(body.rings) && body.rings.includes(what)).join() : null;
+    if (!token || token.length > 400 || !/^[\w-]+$/.test(token)) {
       sendError(res, 400, "invalid_device", "A device token is required.");
       return true;
     }
     db.prepare(`
-      INSERT INTO devices (token, user_id, platform, updated_at, time_sensitive) VALUES (?, ?, ?, ?, ?)
+      INSERT INTO devices (token, user_id, platform, updated_at, time_sensitive, kind, device, quiet, sound, rings) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(token) DO UPDATE SET user_id = excluded.user_id, platform = excluded.platform, updated_at = excluded.updated_at,
-        time_sensitive = excluded.time_sensitive
-    `).run(token, user.id, platform, now(), body.timeSensitive === true ? 1 : 0);
-    send(res, 200, { ok: true, delivery: pushEnabled ? "push" : "stored" });
+        time_sensitive = excluded.time_sensitive, kind = excluded.kind, device = excluded.device, quiet = excluded.quiet, sound = excluded.sound, rings = excluded.rings
+    `).run(token, user.id, platform, now(), body.timeSensitive === true ? 1 : 0, kind, device, quietText(body.quiet), sound, rings);
+    if (rings === "") db.prepare("DELETE FROM devices WHERE token = ?").run(token);
+    // Apple gives a device a new token now and then. The old one would ring a second time.
+    if (device) db.prepare("DELETE FROM devices WHERE device = ? AND kind = ? AND token != ?").run(device, kind, token);
+    send(res, 200, { ok: true, delivery: push.enabled() ? "push" : "stored" });
     return true;
   }
 
@@ -626,7 +663,7 @@ export async function handleFeatures(ctx) {
   if (method === "GET" && path === "/v1/privacy") {
     send(res, 200, {
       contact: "privacy@soulbeat.local",
-      summary: "Soulbeat stores account, room, and optional health-summary data so partners can stay in touch. Health sharing is off until you grant each metric to one partner. Voice clips are kept for 7 days and health summaries and care alerts for 30 days. Distance sharing is off until you turn it on. Then the server keeps only your latest position, for at most 1 day, and shows the other person only the distance. Messages about leaving or being nearby are kept for 1 day. Weight and cycle entries are private until you share them, and are kept until you delete them. Live video and live voice pass through the server and are not stored, unless someone in the conversation records it, which everyone in it can see. A recording is kept like a picture or a voice message. A short voice in your circle is kept while it is there, and 7 days longer. The safety button is off until you set it up. When you press it, the server stores your position, sound, and cameras for the people you chose, until you delete them. Pictures, videos, and chat messages are kept until the person who sent them deletes them. Notes, stickers and drawings are kept until someone in your room deletes them. The server encrypts what you share before it writes it to its disk. Whoever runs the server holds the key and could read it. You can export or delete your account data from Settings. This local build is not a published policy.",
+      summary: "Soulbeat stores account, room, and optional health-summary data so partners can stay in touch. Health sharing is off until you grant each metric to one partner. Voice clips are kept for 7 days and health summaries and care alerts for 30 days. Distance sharing is off until you turn it on. Then the server keeps only your latest position, for at most 1 day, and shows the other person only the distance. Messages about leaving or being nearby are kept for 1 day. Weight and cycle entries are private until you share them, and are kept until you delete them. Live video and live voice pass through the server and are not stored, unless someone in the conversation records it, which everyone in it can see. A recording is kept like a picture or a voice message. A short voice in your circle is kept while it is there, and 7 days longer. The safety button is off until you set it up. When you press it, the server stores your position, sound, and cameras for the people you chose, until you delete them. If you turn on notifications through ntfy, that service (ntfy.sh, unless the server names another) carries short messages about what happened. They contain no names, words, or places, except for care alerts: if you share health data and the other person asked to be told about a limit, that message says your name, the reading, and the limit. Pictures, videos, and chat messages are kept until the person who sent them deletes them. Notes, stickers, drawings, and recorded notification sounds are kept until someone in your room deletes them. The server encrypts what you share before it writes it to its disk. Whoever runs the server holds the key and could read it. You can export or delete your account data from Settings. This local build is not a published policy.",
     });
     return true;
   }

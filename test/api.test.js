@@ -1,5 +1,5 @@
 import { generateKeyPairSync } from "node:crypto";
-import { chmodSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
+import { readFileSync, chmodSync, mkdtempSync, statSync, writeFileSync } from "node:fs";
 import http2 from "node:http2";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -7,7 +7,7 @@ import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { createApp } from "../src/app.js";
 import { homeAddress, loadServerKey } from "../src/access.js";
-import { openTunnel } from "../src/tunnel.js";
+import { keepReachable, openTunnel, ownTunnel } from "../src/tunnel.js";
 import { reduceCanvas } from "../src/canvas.js";
 import { openDatabase } from "../src/db.js";
 import { createNearness } from "../src/nearness.js";
@@ -40,7 +40,7 @@ before(async () => {
     let text = "";
     req.on("data", (part) => { text += part; });
     req.on("end", () => {
-      pushes.push({ token: req.url.split("/").pop(), topic: req.headers["apns-topic"], auth: req.headers.authorization, ...JSON.parse(text) });
+      pushes.push({ token: req.url.split("/").pop(), topic: req.headers["apns-topic"], kind: req.headers["apns-push-type"], collapse: req.headers["apns-collapse-id"], auth: req.headers.authorization, ...JSON.parse(text) });
       res.end();
     });
   });
@@ -1027,6 +1027,23 @@ test("live voice reaches someone who never joined, unless they muted the speaker
   await mute(false);
   assert.equal(await heard(), 1);
 
+  // A mute is for one conversation. The next one is heard again, and who talks back also listens.
+  const live = (who, what) => json(`/v1/rooms/${roomId}/live${what}`, { method: what ? "POST" : "GET", token: who.token, body: what ? { device: "phone" } : undefined });
+  await mute(true);
+  assert.deepEqual((await live(b, "")).payload.live.muted, [a.id]);
+  assert.deepEqual((await live(a, "")).payload.live.muted, []);
+  await live(a, "/leave");
+  await live(a, "/join");
+  assert.deepEqual((await live(b, "")).payload.live.muted, []);
+  assert.equal((await seen(b, a)).voiceMuted, false);
+  await mute(true);
+  await at(b, "talk", "phone");
+  assert.deepEqual((await live(b, "/join")).payload.live.muted, []);
+  await mute(true);
+  await live(a, "/join");
+  assert.deepEqual((await live(b, "")).payload.live.muted, [a.id]);
+  await live(b, "/leave");
+
   // Closing the app ends live voice on that device.
   await at(a, "talk", "phone", "inactive");
   assert.deepEqual((await json(`/v1/rooms/${roomId}/live`, { token: b.token })).payload.live.participants, []);
@@ -1129,6 +1146,41 @@ test("the tunnel shares its address only once it works, and reopens", async () =
     const other = openTunnel({ port: 1, command: "/nowhere/cloudflared", onChange: (change) => { if (change.state === "failed") { other.close(); resolve(change); } } });
   });
   assert.match(missing.message, /not installed/);
+});
+
+test("the owner's own tunnel keeps its address, and its token stays out of the arguments", async () => {
+  const dataDir = mkdtempSync(join(tmpdir(), "soulbeat-tunnel-")), command = join(dataDir, "cloudflared");
+  assert.equal(ownTunnel(dataDir), null);
+  writeFileSync(join(dataDir, "settings.json"), JSON.stringify({ tunnelUrl: "http://home.example.com", tunnelToken: "secret" }));
+  assert.equal(ownTunnel(dataDir), null);
+  writeFileSync(join(dataDir, "settings.json"), JSON.stringify({ tunnelUrl: "https://home.example.com/", tunnelToken: "secret" }));
+  writeFileSync(command, `#!/bin/sh\necho "$* $TUNNEL_TOKEN" > "${join(dataDir, "said")}"\necho "Registered tunnel connection" >&2\nsleep 2\n`);
+  chmodSync(command, 0o755);
+  const url = await new Promise((resolve) => {
+    const tunnel = openTunnel({ port: 1, own: ownTunnel(dataDir), command, isReady: async () => true, onChange: (change) => { if (change.state === "ready") { tunnel.close(); resolve(change.url); } } });
+  });
+  assert.equal(url, "https://home.example.com");
+  assert.equal(readFileSync(join(dataDir, "said"), "utf8").trim(), "tunnel --no-autoupdate run secret");
+});
+
+test("a quick tunnel serves until the owner's address leads here", async () => {
+  const opened = [], seen = [], closed = [];
+  let works = false;
+  const open = (options) => {
+    const name = options.own ? "own" : "quick";
+    opened.push(name);
+    if (options.own) options.isReady("https://home.example.com", () => false).then(() => options.onChange({ state: "ready", url: "https://home.example.com" }));
+    else options.onChange({ state: "ready", url: "https://quick.example.com" });
+    return { close: () => closed.push(name), options };
+  };
+  const reach = keepReachable({ port: 1, own: { url: "https://home.example.com", token: "x" }, open, patience: 20, answers: async () => works, onChange: (change) => seen.push(change.url) });
+  await new Promise((resolve) => setTimeout(resolve, 60));
+  assert.deepEqual([opened, seen], [["own", "quick"], ["https://quick.example.com"]]);
+  works = true;
+  await new Promise((resolve) => setTimeout(resolve, 5_100));
+  assert.equal(seen.at(-1), "https://home.example.com");
+  reach.close();
+  assert.deepEqual(closed.sort(), ["own", "quick"]);
 });
 
 async function pairUp() {
@@ -1436,6 +1488,15 @@ test("a shared note can be ticked by both, archived, and used again", async () =
   const again = await read();
   assert.deepEqual([again.archivedAt, again.items.some((item) => item.done), again.body], [null, false, "Near the station"]);
 
+  // From a list to text and back, without losing a line.
+  await call(bob, "PATCH", `/v1/notes/${note.id}/items/${again.items[0].id}`, { done: true });
+  await call(alice, "PATCH", `/v1/notes/${note.id}`, { as: "text" });
+  const asText = await read();
+  assert.deepEqual([asText.body, asText.items.length], ["Near the station\n✓ Milk\n- Bread\n- Eggs\n- Tea", 0]);
+  await call(alice, "PATCH", `/v1/notes/${note.id}`, { as: "list" });
+  const asList = await read();
+  assert.deepEqual([asList.body, asList.items.map((item) => [item.text, item.done])], ["", [["Near the station", false], ["Milk", true], ["Bread", false], ["Eggs", false], ["Tea", false]]]);
+
   const { events } = (await call(bob, "GET", `/v1/rooms/${roomId}/events?after=0`)).payload;
   assert.ok(!JSON.stringify(events).includes("Milk"));
   const stranger = (await json("/v1/auth/dev", { method: "POST", body: { displayName: "Eve" } })).payload.session.accessToken;
@@ -1570,8 +1631,8 @@ test("a care alert says who, what, and which limit", async () => {
   await json("/v1/health/summary", { method: "POST", token: alice.token, body: { partnerId: bob.id, day: "2026-12-27", steps: 9100 } });
   await new Promise((resolve) => setTimeout(resolve, 200));
   const { alert } = pushes.find((push) => push.token === `care-${bob.id}`).aps;
-  assert.equal(alert.title, "Step goal reached");
-  assert.match(alert.body, /reached 9,100 steps\. The goal is 8,000\.$/);
+  // The reading must not pass through Apple. The device fetches it from here.
+  assert.deepEqual(alert, { title: "Care", body: "A care alert about Alice." });
 });
 
 test("pictures and words are shared with the room only, and only their sender deletes them", async () => {

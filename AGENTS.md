@@ -25,7 +25,8 @@ The schema is in `db.js`. A new column in an existing table also needs an entry 
 - **Health** is shared per value and person, and off until allowed.
 - **Positions** never leave the server as distance (`nearness.js`). The one exception is a safety recording, and only for the people whom its owner chose.
 - **Safety** (`safety.js`): a recording can be started only by its owner's device, never from afar. Pieces are stored at once and served as HLS through a short-lived ticket. A real one can be deleted one day after it ended.
-- **Access** (`access.js`): sign-in is not verified, so requests from outside need the server key. Do not remove that while `/v1/auth/dev` exists.
+- **Access** (`access.js`): accounts with only a name are not verified, so requests from outside need the server key. `TEST_ACCOUNTS=0` turns off both, for a public server where everyone signs in with Apple. Never turn off only one of them.
+- **Push** (`apns.js`): what goes to Apple holds the name and the kind of news, never words, places, or health values. Quiet times are kept per device; safety alerts ignore them.
 - `retention.js` and the text of `/v1/privacy` state the same periods. Change them together.
 - `config.termsVersion` has to match the version in the app. Otherwise nobody is asked to agree.
 

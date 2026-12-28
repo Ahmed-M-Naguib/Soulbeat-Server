@@ -5,6 +5,7 @@ import { DatabaseSync } from "node:sqlite";
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import { createAlerts } from "../src/alerts.js";
+import { createNews } from "../src/news.js";
 import { createApp } from "../src/app.js";
 import { openDatabase } from "../src/db.js";
 import { runRetention } from "../src/retention.js";
@@ -125,12 +126,24 @@ test("a film arrives in parts, also when one is sent twice", async () => {
   assert.equal((await put(1, Buffer.from("end"))).payload.next, 2);
   assert.equal((await put(2, Buffer.from("x"), b)).status, 404);
   await put("poster", PNG);
+  // What both felt during the call comes with the film. What cannot be read is left out.
+  const felt = [{ kind: "touch", at: 900, gesture: "drag", phase: "move", x: 0.4, y: 0.5, force: 0.6 }, { kind: "feel", at: 1500, phase: "hug" }, { kind: "tap", at: 2100, force: 3 }];
+  await put("marks", Buffer.from(JSON.stringify(felt)));
+  assert.equal((await put("marks", Buffer.from("{broken"))).status, 200);
   assert.equal((await call(`/v1/rooms/${room}/media`, { token: b.token })).payload.items.length, 0);
   const { item } = (await call(`/v1/rooms/${room}/media/films/${id}`, { method: "POST", token: a.token })).payload;
   assert.deepEqual([item.video, item.picture, item.durationMs], [true, false, 4000]);
+  assert.deepEqual([item.marked, (await call(`/v1/media/${id}/marks`, { token: b.token })).payload.marks], [true, felt]);
   const film = await call(`/v1/media/${id}`, { token: b.token });
   assert.deepEqual([film.data.toString(), film.headers.get("content-type")], ["film-end", "video/mp4"]);
   assert.ok((await call(`/v1/media/${id}/poster`, { token: b.token })).data.equals(PNG));
+  // It shows both, so the one who did not record can delete it too. Someone else cannot.
+  const words = (await call(`/v1/rooms/${room}/media`, { method: "POST", token: a.token, body: { text: "Mine" } })).payload.item;
+  assert.equal((await call(`/v1/media/${words.id}`, { method: "DELETE", token: b.token })).status, 403);
+  const other = await pair();
+  assert.equal((await call(`/v1/media/${id}`, { method: "DELETE", token: other.a.token })).status, 403);
+  assert.equal((await call(`/v1/media/${id}`, { method: "DELETE", token: b.token })).status, 200);
+  assert.equal((await call(`/v1/media/${id}`, { token: a.token })).status, 404);
 });
 
 test("live video: a second camera, one stage for all, a held picture, and recording", async () => {
@@ -164,6 +177,31 @@ test("live video: a second camera, one stage for all, a held picture, and record
   assert.ok(!(await parts(b, 0)).some(([kind]) => kind === "share"));
   await call(`${at}/leave`, { method: "POST", token: b.token });
   assert.equal((await call(at, { token: a.token })).payload.stage, null);
+});
+
+test("a recorded notification sound is there for both, and at most 1.5 seconds long", async () => {
+  const { a, b, room } = await pair();
+  const wav = (ms) => {
+    const head = Buffer.alloc(44), sound = Buffer.alloc(Math.round(88_200 * ms / 1000), 3);
+    head.write("RIFF", 0); head.writeUInt32LE(36 + sound.length, 4); head.write("WAVEfmt ", 8); head.writeUInt32LE(16, 16); head.writeUInt16LE(1, 20); head.writeUInt16LE(1, 22);
+    head.writeUInt32LE(44_100, 24); head.writeUInt32LE(88_200, 28); head.writeUInt16LE(2, 32); head.writeUInt16LE(16, 34); head.write("data", 36); head.writeUInt32LE(sound.length, 40);
+    return Buffer.concat([head, sound]);
+  };
+  const add = (who, raw) => call(`/v1/rooms/${room}/tunes`, { method: "POST", token: who.token, raw, type: "audio/wav" });
+  const list = async (who) => (await call(`/v1/rooms/${room}/tunes`, { token: who.token })).payload.tunes;
+  assert.equal((await add(a, wav(1700))).status, 400);
+  assert.equal((await add(a, Buffer.alloc(300))).status, 400);
+  const { tune } = (await add(a, wav(1500))).payload;
+  assert.equal(tune.ms, 1500);
+  assert.deepEqual(await list(b), [tune]);
+  assert.ok((await call(`/v1/tunes/${tune.id}`, { token: b.token })).data.equals(wav(1500)));
+  const eve = await person("Eve");
+  assert.equal((await call(`/v1/tunes/${tune.id}`, { token: eve.token })).status, 403);
+  assert.equal((await call(`/v1/rooms/${room}/tunes`, { token: eve.token })).status, 403);
+  assert.equal((await call(`/v1/tunes/${tune.id}`, { method: "DELETE", token: eve.token })).status, 403);
+  assert.equal((await call(`/v1/tunes/${tune.id}`, { method: "DELETE", token: b.token })).status, 200);
+  assert.deepEqual(await list(a), []);
+  assert.equal((await call(`/v1/tunes/${tune.id}`, { token: a.token })).status, 404);
 });
 
 test("a place in the circle can carry a voice, but only one's own", async () => {
@@ -251,40 +289,119 @@ test("safety: a phone that goes silent is noticed, and a practice does not alarm
   db.prepare("INSERT INTO users (id, display_name, created_at) VALUES ('a', 'A', 1), ('b', 'B', 1)").run();
   const safety = createSafety({
     db, dataDir: folder, now: () => time, allow: () => true, blockedEitherWay: () => false, sharedRoom: () => "room", publishTo() {},
-    appendEvent: (room, actor, type) => told.push(type), alert: () => alarms.push(time),
+    appendEvent: (room, actor, type) => told.push(type), alerts: { alert: async (what) => { alarms.push(what); return true; }, server: () => "https://ntfy.sh" },
   });
-  const run = async (method, path, body) => {
+  const run = async (method, path, body, as = "a") => {
     let answer;
     const req = (async function* () { yield Buffer.from(JSON.stringify(body || {})); })();
     const res = { writeHead() {}, end(text) { answer = JSON.parse(text); } };
-    await safety.handle({ req, res, method, path, url: new URL(path, "http://x"), user: { id: "a" } });
+    await safety.handle({ req, res, method, path, url: new URL(path, "http://x"), user: { id: as } });
     return answer;
   };
   await run("PUT", "/v1/safety/contacts", { viewers: ["b"] });
+  const { topic } = await run("POST", "/v1/safety/outside", {}, "b");
+  assert.match(topic, /^sb[0-9a-f]{32}$/);
+  assert.equal((await run("POST", "/v1/safety/outside", {}, "b")).topic, topic);
+  assert.equal((await run("GET", "/v1/safety/outside", {}, "a")).topic, null);
   await run("POST", "/v1/safety", { practice: true });
-  assert.equal(alarms.length, 0);
-  await run("POST", "/v1/safety", {});
-  assert.equal(alarms.length, 1);
+  assert.deepEqual(alarms.splice(0), [{ kind: "practice", topics: [topic], everyone: false }]);
+  const { item } = await run("POST", "/v1/safety", {});
+  assert.deepEqual(alarms.splice(0), [{ kind: "started", topics: [topic], everyone: true }]);
   assert.deepEqual(told.splice(0), ["sos.started", "sos.ended", "sos.started"]);
   time += 30_000;
   safety.sweep();
   safety.sweep();
   assert.deepEqual(told.splice(0), ["sos.silent"]);
+  assert.deepEqual(alarms.splice(0).map((alarm) => alarm.kind), ["silent"]);
+  // Again and again, until the other person looks.
+  for (let again = 0; again < 2; again += 1) { time += 50_000; safety.sweep(); safety.sweep(); }
+  assert.deepEqual(alarms.splice(0).map((alarm) => alarm.kind), ["started", "started"]);
+  await run("GET", `/v1/safety/${item.id}`, null, "b");
+  time += 50_000;
+  safety.sweep();
+  assert.deepEqual(alarms, []);
   time += 13 * 60 * 60_000;
   safety.sweep();
-  assert.deepEqual(told, ["sos.ended"]);
+  assert.deepEqual(told.splice(0), ["sos.ended"]);
+  // Nobody said that all is well, so the message must not sound like it.
+  assert.deepEqual(alarms.splice(0), [{ kind: "unconfirmed", topics: [topic], everyone: false }]);
+  const second = (await run("POST", "/v1/safety", {})).item;
+  assert.equal((await run("POST", `/v1/safety/${second.id}/end`, { reason: "closed" })).item.confirmed, false);
+  const third = (await run("POST", "/v1/safety", {})).item;
+  assert.equal((await run("POST", `/v1/safety/${third.id}/end`, {})).item.confirmed, true);
+  assert.deepEqual(alarms.map((alarm) => alarm.kind), ["started", "unconfirmed", "started", "ended"]);
+});
+
+test("news for a closed app goes out without names, not during quiet hours, and not too often", async () => {
+  const db = openDatabase(mkdtempSync(join(tmpdir(), "soulbeat-news-")));
+  let time = Date.UTC(2026, 11, 28, 12);
+  const sent = [];
+  db.prepare("INSERT INTO users (id, display_name, created_at) VALUES ('b', 'Bea', 1), ('c', 'C', 1)").run();
+  db.prepare("INSERT INTO sos_outside (user_id, topic) VALUES ('b', 'secret')").run();
+  const tellNews = createNews({ db, now: () => time, alerts: { tell: async (topic, what) => { sent.push([topic, what]); } } });
+  assert.equal(tellNews("c", "message"), false);
+  assert.equal(tellNews("b", "sos.started"), false);
+  // Who and how much is only said once the person it is about has agreed to it.
+  const still = { kind: "still", reading: 125, value: 120 };
+  const agreed = db.prepare("UPDATE users SET terms_version = ? WHERE id = 'c'");
+  for (const version of [null, "2026-12-28", "2026-12-28.2", "2027-03-01"]) { agreed.run(version); assert.equal(tellNews("b", "care.alert", still, "c"), true); }
+  const plain = "Your person has been still for longer than your limit.", full = "C has been still for 2 h 5 min. Your limit is 2 h.";
+  assert.deepEqual(sent.map(([, what]) => what.text), [plain, plain, full, full]);
+  assert.deepEqual(sent.splice(0)[0], ["secret", { text: plain, page: "care", urgent: true }]);
+  assert.deepEqual([tellNews("b", "message"), tellNews("b", "message"), tellNews("b", "voice")], [true, false, true]);
+  time += 61_000;
+  assert.equal(tellNews("b", "message"), true);
+  db.prepare("INSERT INTO sos (id, user_id, viewers, started_at, last_at) VALUES ('s', 'b', '[]', 1, 1)").run();
+  time += 61_000;
+  assert.equal(tellNews("b", "message"), false, "nothing rings on a phone that records for safety");
+  db.prepare("UPDATE sos SET ended_at = 2").run();
+  const quiet = db.prepare("UPDATE sos_outside SET quiet = ?");
+  quiet.run(JSON.stringify({ from: 12, until: 15, zone: "Europe/Berlin" }));
+  time += 61_000;
+  assert.equal(tellNews("b", "message"), false);
+  quiet.run(JSON.stringify({ from: 22, until: 13, zone: "Europe/Berlin" }));
+  assert.equal(tellNews("b", "message"), true);
+  let count = 0;
+  for (let again = 0; again < 300; again += 1) { time += 61_000; count += tellNews("b", "tap") ? 1 : 0; }
+  assert.ok(count > 100 && count < 180, String(count));
 });
 
 test("a safety alert can also go to other addresses, without saying who", async () => {
   const folder = mkdtempSync(join(tmpdir(), "soulbeat-alert-"));
   const sent = [];
-  const alert = createAlerts({ dataDir: folder, send: async (url, options) => { sent.push([url, options]); return { ok: true }; } });
-  await alert();
+  const { alert } = createAlerts({ dataDir: folder, pause: async () => {}, send: async (url, options) => { sent.push([url, options]); return { ok: !url.endsWith("/bad") }; } });
+  assert.equal(await alert({ everyone: true }), true);
   assert.equal(sent.length, 0);
   writeFileSync(join(folder, "settings.json"), JSON.stringify({ alertUrls: ["https://ntfy.sh/x", "file:///etc/passwd"] }));
-  await alert();
-  assert.deepEqual(sent.map(([url]) => url), ["https://ntfy.sh/x"]);
+  await alert({ everyone: true, topics: ["one"] });
+  assert.deepEqual(sent.map(([url]) => url), ["https://ntfy.sh/one", "https://ntfy.sh/x"]);
   assert.equal(sent[0][1].headers.priority, "urgent");
+  sent.length = 0;
+  writeFileSync(join(folder, "settings.json"), JSON.stringify({ alertServer: "https://push.example/" }));
+  assert.equal(await alert({ kind: "practice", topics: ["bad"] }), false);
+  assert.deepEqual([sent.length, sent[0][0], sent[0][1].headers.priority], [3, "https://push.example/bad", "default"]);
+});
+
+test("a request that is sent again counts once", async () => {
+  const { a, room } = await pair();
+  const once = { "x-soulbeat-once": "6f1d2c3b-0000-4000-8000-000000000001" };
+  const say = (text, headers) => call(`/v1/rooms/${room}/media`, { method: "POST", token: a.token, body: { text }, headers });
+  const [first, second] = await Promise.all([say("hello", once), say("hello", once)]);
+  const third = await say("hello", once);
+  assert.deepEqual([first.status, second.payload, third.payload], [201, first.payload, first.payload]);
+  await say("hello", { "x-soulbeat-once": "6f1d2c3b-0000-4000-8000-000000000002" });
+  await say("hello");
+  assert.equal((await call(`/v1/rooms/${room}/media`, { token: a.token })).payload.items.length, 3);
+  // Also when the first upload broke off half way.
+  const { connect } = await import("node:net");
+  const { hostname, port } = new URL(base);
+  await new Promise((resolve) => {
+    const socket = connect(Number(port), hostname, () => {
+      socket.write(`POST /v1/rooms/${room}/media HTTP/1.1\r\nhost: x\r\nauthorization: Bearer ${a.token}\r\nx-soulbeat-once: 6f1d2c3b-0000-4000-8000-000000000003\r\ncontent-type: application/json\r\ncontent-length: 90\r\n\r\n{"text":`);
+      setTimeout(() => { socket.destroy(); resolve(); }, 50);
+    });
+  });
+  assert.equal((await say("after a break", { "x-soulbeat-once": "6f1d2c3b-0000-4000-8000-000000000003" })).status, 201);
 });
 
 test("the terms are accepted by version", async () => {

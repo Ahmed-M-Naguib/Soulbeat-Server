@@ -271,6 +271,14 @@ export function openDatabase(dataDir = config.dataDir) {
       PRIMARY KEY (a_id, b_id)
     );
 
+    CREATE TABLE IF NOT EXISTS tunes (
+      id TEXT PRIMARY KEY,
+      room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+      owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      ms INTEGER NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS sounds (
       id TEXT PRIMARY KEY,
       owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -317,6 +325,11 @@ export function openDatabase(dataDir = config.dataDir) {
       viewers TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS sos_outside (
+      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      topic TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS watch_handoffs (
       code TEXT PRIMARY KEY,
       user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -356,10 +369,15 @@ export function openDatabase(dataDir = config.dataDir) {
   // Added later, one table at a time.
   for (const [table, name, definition] of [
     ["media", "marks", "TEXT"], ["media", "voice_ms", "INTEGER"], ["media", "duration_ms", "INTEGER"],
-    ["voice_clips", "kind", "TEXT"], ["users", "terms_version", "TEXT"], ["users", "terms_at", "INTEGER"],
+    ["voice_clips", "kind", "TEXT"], ["sos", "end_reason", "TEXT"], ["sos_segments", "began", "INTEGER"],
+    ["sos_outside", "everything", "INTEGER NOT NULL DEFAULT 1"], ["sos_outside", "heard", "INTEGER NOT NULL DEFAULT 0"], ["sos_outside", "quiet", "TEXT"],
+    ["users", "terms_version", "TEXT"], ["users", "terms_at", "INTEGER"], ["users", "apple_grant", "TEXT"],
+    ["devices", "kind", "TEXT NOT NULL DEFAULT 'app'"], ["devices", "device", "TEXT"], ["devices", "quiet", "TEXT"], ["devices", "sound", "TEXT"], ["devices", "rings", "TEXT"],
+    ["devices", "sandbox", "INTEGER"], ["devices", "reached_at", "INTEGER"],
   ]) {
     if (!db.prepare(`PRAGMA table_info(${table})`).all().some((column) => column.name === name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
   }
+  db.exec("CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id); CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);");
   sealDatabase(db, vault);
   // Voice messages know their whole path. After the folder moved to another place or computer, it is a different one.
   const voices = join(dataDir, "voice");

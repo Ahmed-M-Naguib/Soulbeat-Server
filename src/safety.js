@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { config } from "./config.js";
 import { readBody, readJson, send, sendError } from "./http.js";
 import { id } from "./ids.js";
+import { quietText } from "./quiet.js";
 
 const TRACKS = ["front", "back", "mic"];
 const HOUR = 60 * 60 * 1000;
@@ -12,6 +13,8 @@ const KEEP_AT_LEAST_MS = 24 * HOUR;
 const LONGEST_MS = 12 * HOUR;
 const SILENT_AFTER_MS = 20_000;
 const TICKET_MS = 6 * HOUR;
+const REPEAT_MS = 45_000;
+const REPEAT_TIMES = 12;
 
 /**
  * A person in danger sends their place, sound, and cameras to people they chose before.
@@ -20,7 +23,7 @@ const TICKET_MS = 6 * HOUR;
  * Recordings arrive in pieces of about a second. Each one is on the disk before the phone gets its answer,
  * so everything up to the last second is safe when the phone is lost.
  */
-export function createSafety({ db, dataDir, now, allow, blockedEitherWay, appendEvent, sharedRoom, publishTo, alert }) {
+export function createSafety({ db, dataDir, now, allow, blockedEitherWay, appendEvent, sharedRoom, publishTo, alerts, ring = null }) {
   const { vault } = db;
   const find = (sosId) => db.prepare("SELECT * FROM sos WHERE id = ?").get(sosId);
   const folder = (sosId) => join(dataDir, "sos", sosId);
@@ -37,12 +40,19 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
   }
 
   function shown(sos) {
-    const tracks = db.prepare("SELECT track, count(*) AS pieces, sum(ms) AS ms, max(at) AS last FROM sos_segments WHERE sos_id = ? GROUP BY track").all(sos.id);
+    // Sound and cameras start at different moments. Without the time from the phone, the piece that arrived fastest tells it best.
+    const tracks = db.prepare(`
+      SELECT track, sum(ms) AS ms, max(at) AS last, coalesce(min(began), min(CASE WHEN head = 0 THEN at - passed END)) AS began
+      FROM (SELECT *, sum(ms) OVER (PARTITION BY track ORDER BY seq) AS passed FROM sos_segments WHERE sos_id = ?) GROUP BY track
+    `).all(sos.id);
     return {
-      id: sos.id, userId: sos.user_id, practice: Boolean(sos.practice), startedAt: sos.started_at, endedAt: sos.ended_at, lastAt: sos.last_at, battery: sos.battery,
+      id: sos.id, userId: sos.user_id, practice: Boolean(sos.practice), startedAt: sos.started_at, endedAt: sos.ended_at,
+      // The person ended it, with Face ID or their code. Otherwise it stopped by itself.
+      confirmed: sos.ended_at ? !sos.end_reason : null,
+      lastAt: sos.last_at, battery: sos.battery,
       // Nothing has come for a while, but nobody ended it.
       silent: !sos.ended_at && now() - sos.last_at > SILENT_AFTER_MS,
-      tracks: tracks.map((row) => ({ track: row.track, ms: row.ms, lastAt: row.last })),
+      tracks: tracks.map((row) => ({ track: row.track, ms: row.ms, lastAt: row.last, began: row.began })),
     };
   }
 
@@ -63,6 +73,42 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
     }
   }
 
+  function outside(userId) {
+    const row = db.prepare("SELECT * FROM sos_outside WHERE user_id = ?").get(userId);
+    return { server: alerts.server(), topic: row?.topic ?? null, everything: Boolean(row?.everything ?? 1), heard: Boolean(row?.heard) };
+  }
+
+  /** What the person wants to hear about, whether a test arrived, and when it has to be quiet. */
+  function changeOutside(userId, { everything, heard, quiet }) {
+    if (typeof everything === "boolean") db.prepare("UPDATE sos_outside SET everything = ? WHERE user_id = ?").run(everything ? 1 : 0, userId);
+    if (typeof heard === "boolean") db.prepare("UPDATE sos_outside SET heard = ? WHERE user_id = ?").run(heard ? 1 : 0, userId);
+    if (quiet === undefined) return;
+    db.prepare("UPDATE sos_outside SET quiet = ? WHERE user_id = ?").run(quietText(quiet), userId);
+  }
+
+  const topicOf = (userId) => db.prepare("SELECT topic FROM sos_outside WHERE user_id = ?").get(userId)?.topic ?? null;
+  const reachable = (sos) => viewersOf(sos).filter((viewer) => roomWith(sos, viewer) && !blockedEitherWay(sos.user_id, viewer));
+
+  /** Also reaches people whose app is closed, if they set that up. */
+  function tellOutside(sos, kind, viewers = reachable(sos)) {
+    const topics = viewers.map(topicOf).filter(Boolean);
+    void alerts.alert({ kind: sos.practice ? "practice" : kind, topics, everyone: !sos.practice && kind !== "ended" && kind !== "unconfirmed" });
+  }
+
+  // Who has opened a running alert, and how often the others were told again.
+  const looked = new Set(), repeats = new Map();
+  /** Nobody should miss the one notification that counts, so it comes again until they look. */
+  function remind(sos) {
+    if (sos.practice) return;
+    const last = repeats.get(sos.id) || { at: sos.started_at, times: 0 };
+    if (last.times >= REPEAT_TIMES || now() - last.at < REPEAT_MS) return;
+    const missing = reachable(sos).filter((viewer) => !looked.has(`${sos.id} ${viewer}`));
+    repeats.set(sos.id, { at: now(), times: last.times + 1 });
+    for (const viewer of missing) ring?.(viewer, sos);
+    const topics = missing.map(topicOf).filter(Boolean);
+    if (topics.length) void alerts.alert({ kind: "started", topics });
+  }
+
   const lastTold = new Map();
   /** Passing news for viewers: something new can be fetched. */
   function nudge(sos) {
@@ -76,10 +122,15 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
 
   const touch = (sos) => db.prepare("UPDATE sos SET last_at = ? WHERE id = ?").run(now(), sos.id);
 
-  function end(sos) {
+  /** `reason` is there when nobody confirmed that all is well: the app was closed, or it went on for too long. */
+  function end(sos, reason = null) {
     if (sos.ended_at) return;
-    db.prepare("UPDATE sos SET ended_at = ? WHERE id = ?").run(now(), sos.id);
-    tell(sos, "sos.ended");
+    db.prepare("UPDATE sos SET ended_at = ?, end_reason = ? WHERE id = ?").run(now(), reason, sos.id);
+    tell(sos, "sos.ended", { confirmed: !reason });
+    // Nobody needs to hear about the end of a practice twice.
+    if (!sos.practice) tellOutside(sos, reason ? "unconfirmed" : "ended");
+    repeats.delete(sos.id);
+    for (const viewer of viewersOf(sos)) looked.delete(`${sos.id} ${viewer}`);
   }
 
   async function handle({ req, res, method, path, url, user }) {
@@ -90,6 +141,25 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
         db.prepare("INSERT INTO sos_contacts (user_id, viewers) VALUES (?, ?) ON CONFLICT (user_id) DO UPDATE SET viewers = excluded.viewers").run(user.id, JSON.stringify(chosen));
       } else if (method !== "GET") return false;
       send(res, 200, { viewers: contacts(user.id) });
+      return true;
+    }
+
+    if (path === "/v1/safety/outside" || path === "/v1/safety/outside/test") {
+      if (path.endsWith("test")) {
+        if (method !== "POST" || !topicOf(user.id)) return false;
+        if (!allow(`outside:${user.id}`, { windowMs: 60_000, max: 5 })) {
+          sendError(res, 429, "rate_limited", "Wait a minute and try again.");
+          return true;
+        }
+        send(res, 200, { ok: await alerts.alert({ kind: "test", topics: [topicOf(user.id)] }) });
+        return true;
+      }
+      // Hard to guess, because whoever knows the name can listen.
+      if (method === "POST" && !topicOf(user.id)) db.prepare("INSERT INTO sos_outside (user_id, topic) VALUES (?, ?)").run(user.id, `sb${randomBytes(16).toString("hex")}`);
+      else if (method === "DELETE") db.prepare("DELETE FROM sos_outside WHERE user_id = ?").run(user.id);
+      else if (method === "PATCH") changeOutside(user.id, await readJson(req));
+      else if (method !== "GET" && method !== "POST") return false;
+      send(res, 200, outside(user.id));
       return true;
     }
 
@@ -114,13 +184,13 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
         send(res, 200, { item: shown(open), next });
         return true;
       }
-      if (open) end(open);
+      if (open) end(open, now() - open.started_at < LONGEST_MS ? null : "time");
       const sosId = id();
       db.prepare("INSERT INTO sos (id, user_id, viewers, practice, started_at, last_at) VALUES (?, ?, ?, ?, ?, ?)")
         .run(sosId, user.id, JSON.stringify(viewers), body.practice ? 1 : 0, now(), now());
       const sos = find(sosId);
       tell(sos, "sos.started");
-      if (!sos.practice) void alert();
+      tellOutside(sos, "started");
       send(res, 201, { item: shown(sos), next: { front: 0, back: 0, mic: 0 } });
       return true;
     }
@@ -135,6 +205,7 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
     const isMine = sos.user_id === user.id;
 
     if (method === "GET" && !what) {
+      if (!isMine && !sos.ended_at) looked.add(`${sos.id} ${user.id}`);
       send(res, 200, { item: shown(sos), places: places(sos.id, Number(url.searchParams.get("after")) || 0) });
       return true;
     }
@@ -171,12 +242,12 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
     }
     if (method !== "POST") return false;
     if (what === "end") {
-      end(sos);
+      end(sos, (await readJson(req)).reason === "closed" ? "closed" : null);
       send(res, 200, { item: shown(find(sos.id)) });
       return true;
     }
     if (sos.ended_at || now() - sos.started_at > LONGEST_MS) {
-      end(sos);
+      end(sos, "time");
       sendError(res, 409, "ended", "This has ended.");
       return true;
     }
@@ -189,8 +260,9 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
       const data = await readBody(req, config.sosSegmentMaxBytes);
       if (!db.prepare("SELECT 1 FROM sos_segments WHERE sos_id = ? AND track = ? AND seq = ?").get(sos.id, track, seq)) {
         vault.writeFile(file(sos.id, track, seq), data);
-        db.prepare("INSERT INTO sos_segments (sos_id, track, seq, head, ms, at) VALUES (?, ?, ?, ?, ?, ?)")
-          .run(sos.id, track, seq, url.searchParams.get("head") === "1" ? 1 : 0, ms, now());
+        const head = url.searchParams.get("head") === "1" ? 1 : 0, began = Math.round(Number(url.searchParams.get("began"))) || null;
+        db.prepare("INSERT INTO sos_segments (sos_id, track, seq, head, ms, at, began) VALUES (?, ?, ?, ?, ?, ?, ?)")
+          .run(sos.id, track, seq, head, ms, now(), head ? null : began);
       }
       touch(sos);
       nudge(sos);
@@ -223,17 +295,18 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
     if (seq != null) {
       try {
         const data = vault.readFile(file(sos.id, track, Number(seq)));
-        res.writeHead(200, { "content-type": "video/mp4", "cache-control": "private, max-age=86400" });
+        res.writeHead(200, { "content-type": track === "mic" ? "audio/mp4" : "video/mp4", "cache-control": "private, max-age=86400" });
         return void res.end(data);
       } catch { return void sendError(res, 404, "not_found", "This piece is missing."); }
     }
+    const type = track === "mic" ? "audio/mp4" : "video/mp4";
     const rows = db.prepare("SELECT seq, head, ms FROM sos_segments WHERE sos_id = ? AND track = ? ORDER BY seq").all(sos.id, track);
     if (kind === "mp4") {
       // Each start of the camera is a film of its own. The longest one is offered as a file.
       const films = [];
       for (const row of rows) { if (row.head) films.push([]); films.at(-1)?.push(row); }
       const film = films.sort((a, b) => b.length - a.length)[0] || [];
-      res.writeHead(200, { "content-type": "video/mp4", "cache-control": "no-store", "content-disposition": `attachment; filename="soulbeat-${track}.mp4"` });
+      res.writeHead(200, { "content-type": type, "cache-control": "no-store", "content-disposition": `attachment; filename="soulbeat-${track}.${track === "mic" ? "m4a" : "mp4"}"` });
       for (const row of film) { try { res.write(vault.readFile(file(sos.id, track, row.seq))); } catch { /* missing */ } }
       return void res.end();
     }
@@ -266,11 +339,15 @@ export function createSafety({ db, dataDir, now, allow, blockedEitherWay, append
   /** Says so when a phone stops sending, and clears what is over. */
   function sweep() {
     for (const sos of db.prepare("SELECT * FROM sos WHERE ended_at IS NULL").all()) {
-      if (now() - sos.last_at > LONGEST_MS || now() - sos.started_at > LONGEST_MS) end(sos);
-      else if (now() - sos.last_at <= SILENT_AFTER_MS) toldSilent.delete(sos.id);
-      else if (!toldSilent.has(sos.id)) {
-        toldSilent.add(sos.id);
-        tell(sos, "sos.silent");
+      if (now() - sos.last_at > LONGEST_MS || now() - sos.started_at > LONGEST_MS) end(sos, "time");
+      else {
+        remind(sos);
+        if (now() - sos.last_at <= SILENT_AFTER_MS) toldSilent.delete(sos.id);
+        else if (!toldSilent.has(sos.id)) {
+          toldSilent.add(sos.id);
+          tell(sos, "sos.silent");
+          if (!sos.practice) tellOutside(sos, "silent");
+        }
       }
     }
     for (const row of db.prepare("SELECT id FROM sos WHERE practice = 1 AND started_at < ?").all(now() - 24 * HOUR)) remove(row.id);

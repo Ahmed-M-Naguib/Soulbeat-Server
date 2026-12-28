@@ -5,22 +5,25 @@ import { bearer, readJson, send, sendError } from "./http.js";
 import { createHub } from "./hub.js";
 import { id, inviteCode, token } from "./ids.js";
 import { createRateLimiter } from "./rateLimit.js";
-import { verifyAppleIdentityToken } from "./appleAuth.js";
+import { createAppleGrants, verifyAppleIdentityToken } from "./appleAuth.js";
 import { createBody } from "./body.js";
 import { createCalls } from "./calls.js";
-import { careNews, createCare } from "./care.js";
+import { createCare } from "./care.js";
 import { createDrawings } from "./drawings.js";
 import { createFeatureState, endLiveFor, grantedMetrics, handleFeatures, sharedRoom } from "./features.js";
 import { createAlerts } from "./alerts.js";
+import { createNews } from "./news.js";
 import { createMedia } from "./media.js";
 import { createNearness } from "./nearness.js";
 import { createNotes } from "./notes.js";
+import { createOnce } from "./once.js";
 import { createReceipts } from "./receipts.js";
 import { runRetention } from "./retention.js";
 import { createPalettes } from "./palette.js";
 import { createSafety } from "./safety.js";
 import { createStickers } from "./stickers.js";
-import { createPushSender } from "./apns.js";
+import { createTunes } from "./tunes.js";
+import { createAppleKey, createPushSender } from "./apns.js";
 import { clientAddress, hasServerKey, homeAddress, isRemote, loadServerKey } from "./access.js";
 
 function now() {
@@ -36,19 +39,27 @@ function publicUser(row) {
 }
 
 /** `reach` says how clients find this server: its key and its home and public addresses. */
-export function createApp({ dataDir, reach = {} } = {}) {
+export function createApp({ dataDir, reach = {}, testAccounts = config.testAccounts } = {}) {
   const resolvedDataDir = dataDir || config.dataDir;
   const db = openDatabase(resolvedDataDir);
   runRetention(db, resolvedDataDir);
   const hub = createHub();
   const allow = createRateLimiter();
   const featureState = createFeatureState();
-  const push = createPushSender(db);
+  const repeated = createOnce();
+  const appleKey = createAppleKey(resolvedDataDir);
+  const push = createPushSender({ db, now, appleKey });
+  const appleGrants = createAppleGrants({ db, appleKey });
+  const alerts = createAlerts({ dataDir: resolvedDataDir });
+  const tellNews = createNews({ db, now, alerts });
   const notifyTypes = new Set(["reaction", "attention", "haptic", "tap", "message", "voice", "touch", "stroke.begin", "live.joined", "care.alert", "note.created", "near.left", "near.arrived", "media.added", "call.joined", "palette.sent", "sos.started", "sos.silent", "sos.ended"]);
   // Sent to whoever is connected, and never stored.
   const passingTypes = new Set(["presence", "health", "receipt", "nearness", "sos.moved"]);
   // These repeat quickly, so one notification covers a while.
   const notifyGapMs = { touch: 60_000, "stroke.begin": 5 * 60_000, "live.joined": 60_000, "call.joined": 60_000 };
+  /** What the widgets show. A feeling is worth telling them at once, the rest can wait a few minutes. */
+  const widgetsSoon = new Set(["reaction", "attention", "haptic", "message", "near.left", "near.arrived"]);
+  const widgetsCalm = new Set(["note.created", "note.changed", "reminder.updated"]);
   const lastNotified = new Map();
   // Which page each device is on. In memory, like subscribers: it is only true right now.
   const whereabouts = new Map();
@@ -84,6 +95,18 @@ export function createApp({ dataDir, reach = {} } = {}) {
       now() + config.refreshTtlSec * 1000,
     );
     return { accessToken, refreshToken, expiresIn: config.accessTtlSec };
+  }
+
+  /** Who Apple says this is, or an answer that says why not. */
+  async function appleIdentity(res, { identityToken, nonce }) {
+    if (!identityToken) {
+      sendError(res, 400, "identity_token_required", "Sign in with Apple requires an identity token.");
+      return null;
+    }
+    try { return await verifyAppleIdentityToken(identityToken, config.appleAudiences, nonce); } catch (error) {
+      sendError(res, 401, "invalid_apple_token", error.message || "Apple identity token was rejected.");
+      return null;
+    }
   }
 
   function membership(roomId, userId) {
@@ -319,17 +342,33 @@ export function createApp({ dataDir, reach = {} } = {}) {
     db.prepare("UPDATE rooms SET revision = ? WHERE id = ?").run(revision, roomId);
     const event = { revision, roomId, actorId, type, payload, createdAt };
     hub.publish(roomId, event);
-    if (notifyTypes.has(type) && shouldNotify(roomId, actorId, type, payload)) {
+    // The first one in live voice or video can ring. Coming back a moment later does not ring again.
+    const rings = payload.starts && !payload.video && isTime(`ring:${roomId}:${actorId}:${type}`, 15_000) ? { "live.joined": "live", "call.joined": "video" }[type] : null;
+    const tells = notifyTypes.has(type) && shouldNotify(roomId, actorId, type, payload);
+    if (tells || rings) {
       const actor = db.prepare("SELECT display_name FROM users WHERE id = ?").get(actorId);
       const name = actor?.display_name || "Someone";
-      const { title, body } = notificationText(type, payload, name);
+      // Apple's rules allow no health values in a push. The device asks this server for them before it shows it.
+      const { title, body } = type === "care.alert" ? { title: "Care", body: `A care alert about ${name}.` } : { title: "Soulbeat", body: notificationBody(type, payload, name) };
+      const loud = type.startsWith("sos.") && !payload.practice;
       const urgent = type === "attention" || type === "sos.started" || type === "sos.silent" || (type === "care.alert" && payload.kind !== "steps");
       for (const member of roomMembers(roomId)) {
         if (member.id === actorId || !canSee(member.id, event)) continue;
         if (type === "live.joined" && (voiceMuted(member.id, actorId) || payload.video)) continue;
         // Someone with the app open already sees these as they happen.
         if (notifyGapMs[type] && currentPlace(member.id)) continue;
-        void push.notifyUser(member.id, title, body, notificationPage(type, payload), urgent);
+        const notice = { title, body, page: notificationPage(type, payload), urgent, loud, room: roomId, revision, type };
+        if (rings) void push.ring(member.id, { room: roomId, from: actorId, name, kind: rings }).then((without) => tells && push.notify(member.id, { ...notice, without }));
+        else void push.notify(member.id, notice);
+        if (tells && !currentPlace(member.id) && !push.reaches(member.id)) tellNews(member.id, type, payload, actorId);
+      }
+    }
+    if (widgetsSoon.has(type) || widgetsCalm.has(type)) {
+      for (const member of roomMembers(roomId)) {
+        if (!canSee(member.id, event)) continue;
+        push.refresh(member.id, { soon: widgetsSoon.has(type) && member.id !== actorId });
+        // Reminders ring from the phone itself, so a closed app has to hear about a new one.
+        if (type === "reminder.updated" && member.id !== actorId) push.wakeApps(member.id);
       }
     }
     return event;
@@ -339,7 +378,10 @@ export function createApp({ dataDir, reach = {} } = {}) {
     if (type === "touch" && payload.phase !== "begin") return false;
     const gap = notifyGapMs[type];
     if (!gap) return true;
-    const key = `${roomId}:${actorId}:${type}`;
+    return isTime(`${roomId}:${actorId}:${type}`, gap);
+  }
+
+  function isTime(key, gap) {
     if (now() - (lastNotified.get(key) || 0) < gap) return false;
     lastNotified.set(key, now());
     return true;
@@ -354,10 +396,6 @@ export function createApp({ dataDir, reach = {} } = {}) {
     if (type === "note.created") return "notes";
     if (type === "stroke.begin" || (type === "touch" && payload.gesture !== "beat")) return "draw";
     return "us";
-  }
-
-  function notificationText(type, payload, name) {
-    return type === "care.alert" ? careNews(name, payload) : { title: "Soulbeat", body: notificationBody(type, payload, name) };
   }
 
   function notificationBody(type, payload, name) {
@@ -375,7 +413,7 @@ export function createApp({ dataDir, reach = {} } = {}) {
     if (type === "near.arrived") return `${name} is nearby.`;
     if (type === "sos.started") return payload.practice ? `${name} is trying the safety button. Nothing is wrong.` : `${name} needs help. Open Soulbeat now.`;
     if (type === "sos.silent") return `Nothing more is coming from ${name}. Everything until now is saved.`;
-    if (type === "sos.ended") return payload.practice ? `${name} finished the practice.` : `${name} ended the safety alert.`;
+    if (type === "sos.ended") return payload.practice ? `${name} finished the practice.` : payload.confirmed === false ? `The recording stopped by itself. ${name} did not confirm that all is well.` : `${name} ended the safety alert.`;
     if (type === "media.added" && payload.video) return `${name} sent a video.`;
     if (type === "media.added") return payload.picture ? `${name} sent a picture.` : `${name} wrote to you.`;
     if (type === "call.joined") return `${name} is on live video.`;
@@ -393,17 +431,24 @@ export function createApp({ dataDir, reach = {} } = {}) {
   function publishTo(roomId, actorId, to, type) {
     const room = db.prepare("SELECT revision FROM rooms WHERE id = ?").get(roomId);
     hub.publish(roomId, { revision: room.revision, roomId, actorId, type, payload: { to }, createdAt: now() });
+    if (type === "nearness") push.refresh(to);
   }
 
   const shared = { db, now, requireMember, canSendToRoom, blockedEitherWay, appendEvent };
   const notes = createNotes(shared);
   const drawings = createDrawings(shared);
+  const tunes = createTunes({ ...shared, dataDir: resolvedDataDir, allow });
   const stickers = createStickers({ ...shared, dataDir: resolvedDataDir, allow, sharedRoom: (a, b) => sharedRoom(db, a, b) });
   const receipts = createReceipts({ ...shared, publishTo });
   const nearness = createNearness({ ...shared, publishTo, allow, sharedRoom: (a, b) => sharedRoom(db, a, b) });
   const media = createMedia({ ...shared, dataDir: resolvedDataDir, allow });
   const calls = createCalls({ ...shared, deviceIsActive });
-  const safety = createSafety({ ...shared, dataDir: resolvedDataDir, allow, publishTo, sharedRoom: (a, b) => sharedRoom(db, a, b), alert: createAlerts({ dataDir: resolvedDataDir }) });
+  const safety = createSafety({ ...shared, dataDir: resolvedDataDir, allow, publishTo, sharedRoom: (a, b) => sharedRoom(db, a, b), alerts,
+    ring(viewer, sos) {
+      const name = db.prepare("SELECT display_name FROM users WHERE id = ?").get(sos.user_id)?.display_name || "Someone";
+      void push.notify(viewer, { title: "Soulbeat", body: notificationBody("sos.started", {}, name), page: "safety", urgent: true, loud: true, type: "sos.started" });
+    },
+  });
   const palettes = createPalettes(shared);
   const bodyLog = createBody({
     db, now, blockedEitherWay, publishTo,
@@ -424,7 +469,7 @@ export function createApp({ dataDir, reach = {} } = {}) {
     if (method === "OPTIONS") {
       res.writeHead(204, {
         "access-control-allow-origin": "*",
-        "access-control-allow-headers": "authorization, content-type, x-soulbeat-key",
+        "access-control-allow-headers": "authorization, content-type, x-soulbeat-key, x-soulbeat-once",
         "access-control-allow-methods": "GET,POST,PUT,PATCH,DELETE,OPTIONS",
       });
       res.end();
@@ -435,7 +480,7 @@ export function createApp({ dataDir, reach = {} } = {}) {
 
     try {
       if (method === "GET" && path === "/health") {
-        send(res, 200, { ok: true, service: "soulbeat", time: now() });
+        send(res, 200, { ok: true, service: "soulbeat", time: now(), signIn: testAccounts ? ["apple", "name"] : ["apple"] });
         return;
       }
 
@@ -445,9 +490,10 @@ export function createApp({ dataDir, reach = {} } = {}) {
         return;
       }
 
-      // Sign-in is not verified yet, so strangers on the internet must not get this far.
+      // Anyone can make an account with only a name, so strangers on the internet must not get this far.
+      // A server without such accounts is open: there, Apple says who somebody is.
       // With a public address, a proxy that forgets its headers must not make strangers look like home.
-      if ((reach.isPublic || isRemote(req)) && !hasServerKey(req, reach.key)) {
+      if (testAccounts && (reach.isPublic || isRemote(req)) && !hasServerKey(req, reach.key)) {
         if (!allow(`key:${clientAddress(req)}`, { windowMs: 60_000, max: 30 })) {
           sendError(res, 429, "rate_limited", "Too many attempts. Try again shortly.");
           return;
@@ -455,6 +501,8 @@ export function createApp({ dataDir, reach = {} } = {}) {
         sendError(res, 403, "server_key_required", "Open the connect link from the Soulbeat server on this device.");
         return;
       }
+
+      if (await repeated(req, res)) return;
 
       if (method === "GET" && path === "/v1/spike/echo") {
         send(res, 200, { ok: true, echoedAt: now(), path: "https-get" });
@@ -467,7 +515,16 @@ export function createApp({ dataDir, reach = {} } = {}) {
         return;
       }
 
+      if (method === "POST" && path.startsWith("/v1/auth/") && !testAccounts && !allow(`sign-in:${clientAddress(req)}`, config.signInRateLimit)) {
+        sendError(res, 429, "rate_limited", "Too many attempts. Try again shortly.");
+        return;
+      }
+
       if (method === "POST" && path === "/v1/auth/dev") {
+        if (!testAccounts) {
+          sendError(res, 403, "test_accounts_off", "Sign in with Apple on this server.");
+          return;
+        }
         const body = await readJson(req);
         const displayName = String(body.displayName || "Watch User").trim().slice(0, 40) || "Watch User";
         const userId = id();
@@ -482,24 +539,9 @@ export function createApp({ dataDir, reach = {} } = {}) {
 
       if (method === "POST" && path === "/v1/auth/apple") {
         const body = await readJson(req);
-        let appleSub = String(body.appleSub || "").trim();
-        const identityToken = String(body.identityToken || "").trim();
-        if (identityToken) {
-          try {
-            const payload = await verifyAppleIdentityToken(identityToken, config.appleAudiences);
-            appleSub = payload.sub;
-          } catch (error) {
-            sendError(res, 401, "invalid_apple_token", error.message || "Apple identity token was rejected.");
-            return;
-          }
-        } else if (process.env.ALLOW_UNVERIFIED_APPLE !== "1") {
-          sendError(res, 400, "identity_token_required", "Sign in with Apple requires an identity token.");
-          return;
-        }
-        if (!appleSub) {
-          sendError(res, 400, "invalid_apple_sub", "appleSub is required for Sign in with Apple.");
-          return;
-        }
+        const apple = await appleIdentity(res, body);
+        if (!apple) return;
+        const appleSub = apple.sub;
         let user = db.prepare("SELECT * FROM users WHERE apple_sub = ?").get(appleSub);
         if (!user) {
           const userId = id();
@@ -510,6 +552,7 @@ export function createApp({ dataDir, reach = {} } = {}) {
           `).run(userId, appleSub, displayName, now());
           user = db.prepare("SELECT * FROM users WHERE id = ?").get(userId);
         }
+        void appleGrants.keep(user.id, apple.aud, body.authorizationCode);
         send(res, 200, { user: publicUser(user), session: issueSession(user.id) });
         return;
       }
@@ -529,7 +572,11 @@ export function createApp({ dataDir, reach = {} } = {}) {
       if (method === "POST" && path === "/v1/auth/signout") {
         const access = bearer(req);
         const session = access ? db.prepare("SELECT * FROM sessions WHERE access_token = ?").get(access) : null;
-        if (session) db.prepare("DELETE FROM sessions WHERE user_id = ?").run(session.user_id);
+        if (session) {
+          db.prepare("DELETE FROM sessions WHERE user_id = ?").run(session.user_id);
+          // The next person on this phone must not see news that were meant for this one.
+          db.prepare("DELETE FROM devices WHERE user_id = ?").run(session.user_id);
+        }
         send(res, 200, { ok: true });
         return;
       }
@@ -598,7 +645,27 @@ export function createApp({ dataDir, reach = {} } = {}) {
       }
 
       if (method === "GET" && path === "/v1/me") {
-        send(res, 200, { user: publicUser(user) });
+        send(res, 200, { user: { ...publicUser(user), apple: Boolean(user.apple_sub) } });
+        return;
+      }
+
+      // An account that began with only a name gets a sign-in with Apple, and keeps everything it has.
+      if (method === "POST" && path === "/v1/me/apple") {
+        const body = await readJson(req);
+        const apple = await appleIdentity(res, body);
+        if (!apple) return;
+        const owner = db.prepare("SELECT id FROM users WHERE apple_sub = ?").get(apple.sub);
+        if (owner && owner.id !== user.id) {
+          sendError(res, 409, "apple_in_use", "This Apple Account already belongs to another Soulbeat account.");
+          return;
+        }
+        if (user.apple_sub && user.apple_sub !== apple.sub) {
+          sendError(res, 409, "apple_linked", "This account already has another Apple Account.");
+          return;
+        }
+        db.prepare("UPDATE users SET apple_sub = ? WHERE id = ?").run(apple.sub, user.id);
+        void appleGrants.keep(user.id, apple.aud, body.authorizationCode);
+        send(res, 200, { user: { ...publicUser(user), apple: true } });
         return;
       }
 
@@ -617,8 +684,10 @@ export function createApp({ dataDir, reach = {} } = {}) {
       if (method === "DELETE" && path === "/v1/me") {
         drawings.forget(user.id);
         stickers.forget(user.id);
+        tunes.forget(user.id);
         media.forget(user.id);
         safety.forget(user.id);
+        await appleGrants.end(user.id);
         db.prepare("DELETE FROM users WHERE id = ?").run(user.id);
         send(res, 200, { ok: true });
         return;
@@ -1056,6 +1125,7 @@ export function createApp({ dataDir, reach = {} } = {}) {
 
       if (await care.handle({ req, res, method, path, url, user })) return;
       if (await stickers.handle({ req, res, method, path, user })) return;
+      if (await tunes.handle({ req, res, method, path, user })) return;
       if (await media.handle({ req, res, method, path, url, user })) return;
       if (await safety.handle({ req, res, method, path, url, user })) return;
       if (await calls.handle({ req, res, method, path, url, user })) return;
@@ -1088,7 +1158,7 @@ export function createApp({ dataDir, reach = {} } = {}) {
         dataDir: resolvedDataDir,
         deviceIsActive,
         voiceMuted,
-        pushEnabled: push.enabled,
+        push,
       });
       if (handled) return;
 
@@ -1100,12 +1170,16 @@ export function createApp({ dataDir, reach = {} } = {}) {
   }
 
   const server = createServer(handle);
+  // Longer than phones and the tunnel keep a quiet connection, so it never closes just as they use it again.
+  server.keepAliveTimeout = 120_000;
+  server.headersTimeout = 125_000;
   server.on("close", () => {
     clearInterval(sweep);
     clearInterval(nearSweep);
     clearInterval(safetySweep);
     for (const link of links.values()) clearTimeout(link.timer);
     links.clear();
+    push.close();
   });
   return { server, db };
 }

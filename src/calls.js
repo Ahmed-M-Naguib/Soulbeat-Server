@@ -78,10 +78,11 @@ export function createCalls({ requireMember, canSendToRoom, blockedEitherWay, ap
       }
       const body = await readJson(req);
       const isNew = !calls.get(roomId)?.people.has(user.id);
+      const starts = people(roomId, user.id).length === 0;
       callIn(roomId).people.set(user.id, {
         userId: user.id, camera: body.camera !== false, device: String(body.device || "").slice(0, 64) || null, joinedAt: now(),
       });
-      if (isNew) appendEvent(roomId, user.id, "call.joined", {});
+      if (isNew) appendEvent(roomId, user.id, "call.joined", { starts: starts || undefined });
       send(res, 200, shown(roomId, user.id));
       return true;
     }
