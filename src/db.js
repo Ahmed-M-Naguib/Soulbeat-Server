@@ -287,45 +287,6 @@ export function openDatabase(dataDir = config.dataDir) {
       created_at INTEGER NOT NULL
     );
 
-    CREATE TABLE IF NOT EXISTS sos (
-      id TEXT PRIMARY KEY,
-      user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-      viewers TEXT NOT NULL,
-      practice INTEGER NOT NULL DEFAULT 0,
-      started_at INTEGER NOT NULL,
-      last_at INTEGER NOT NULL,
-      ended_at INTEGER,
-      battery REAL
-    );
-
-    CREATE TABLE IF NOT EXISTS sos_segments (
-      sos_id TEXT NOT NULL REFERENCES sos(id) ON DELETE CASCADE,
-      track TEXT NOT NULL,
-      seq INTEGER NOT NULL,
-      head INTEGER NOT NULL,
-      ms INTEGER NOT NULL,
-      at INTEGER NOT NULL,
-      PRIMARY KEY (sos_id, track, seq)
-    );
-
-    CREATE TABLE IF NOT EXISTS sos_places (
-      sos_id TEXT NOT NULL REFERENCES sos(id) ON DELETE CASCADE,
-      place TEXT NOT NULL,
-      at INTEGER NOT NULL
-    );
-
-    CREATE TABLE IF NOT EXISTS sos_felt (
-      sos_id TEXT NOT NULL REFERENCES sos(id) ON DELETE CASCADE,
-      phrase TEXT NOT NULL,
-      sent_at INTEGER NOT NULL,
-      taken_at INTEGER
-    );
-
-    CREATE TABLE IF NOT EXISTS sos_contacts (
-      user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
-      viewers TEXT NOT NULL
-    );
-
     CREATE TABLE IF NOT EXISTS sos_outside (
       user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
       topic TEXT NOT NULL
@@ -370,12 +331,12 @@ export function openDatabase(dataDir = config.dataDir) {
   // Added later, one table at a time.
   for (const [table, name, definition] of [
     ["media", "marks", "TEXT"], ["media", "voice_ms", "INTEGER"], ["media", "duration_ms", "INTEGER"],
-    ["voice_clips", "kind", "TEXT"], ["sos", "end_reason", "TEXT"], ["sos_segments", "began", "INTEGER"],
+    ["voice_clips", "kind", "TEXT"],
     ["sos_outside", "everything", "INTEGER NOT NULL DEFAULT 1"], ["sos_outside", "heard", "INTEGER NOT NULL DEFAULT 0"], ["sos_outside", "quiet", "TEXT"],
     ["users", "terms_version", "TEXT"], ["users", "terms_at", "INTEGER"], ["users", "apple_grant", "TEXT"],
     ["devices", "kind", "TEXT NOT NULL DEFAULT 'app'"], ["devices", "device", "TEXT"], ["devices", "quiet", "TEXT"], ["devices", "sound", "TEXT"], ["devices", "rings", "TEXT"],
     ["devices", "sandbox", "INTEGER"], ["devices", "reached_at", "INTEGER"],
-    ["memberships", "seen_at", "INTEGER"], ["sos", "room_id", "TEXT"], ["sos", "answers", "TEXT"], ["sos_contacts", "room_id", "TEXT"],
+    ["memberships", "seen_at", "INTEGER"],
   ]) {
     if (!db.prepare(`PRAGMA table_info(${table})`).all().some((column) => column.name === name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${definition}`);
   }

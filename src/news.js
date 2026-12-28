@@ -2,11 +2,10 @@ import { careNews } from "./care.js";
 import { isQuiet } from "./quiet.js";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
-/** The free service takes 250 messages a day from one server. The rest is kept for safety alerts. */
+/** The free service takes 250 messages a day from one server. The rest is for tests, and to stay clear of the limit. */
 const MOST_A_DAY = 180;
 const GAP_MS = 60_000;
 
-/** Safety alerts have their own way (`safety.js`). */
 const NEWS = {
   reaction: ["Your person sent you a feeling.", "us"],
   haptic: ["Your person sent you a touch.", "us"],
@@ -55,8 +54,6 @@ export function createNews({ db, now, alerts }) {
     const row = db.prepare("SELECT o.*, u.availability FROM sos_outside o JOIN users u ON u.id = o.user_id WHERE o.user_id = ?").get(userId);
     const what = type === "touch" ? (payload.gesture === "beat" ? ["Your person is sharing a heartbeat.", "us"] : ["Your person is touching the canvas.", "draw"]) : type === "care.alert" ? [careText(actorId, payload), "care"] : NEWS[type];
     if (!row?.everything || !what || ["quiet", "hidden"].includes(row.availability) || isQuiet(row.quiet, now())) return false;
-    // A phone that is recording for its owner's safety must stay silent.
-    if (db.prepare("SELECT 1 FROM sos WHERE user_id = ? AND ended_at IS NULL").get(userId)) return false;
     const urgent = type === "attention" || (type === "care.alert" && payload.kind !== "steps");
     const key = `${userId} ${type}`;
     if (type !== "care.alert" && now() - (last.get(key) ?? -Infinity) < GAP_MS) return false;

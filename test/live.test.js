@@ -1,15 +1,13 @@
 import { mkdtempSync } from "node:fs";
-import { get } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { after, before, test } from "node:test";
-import { gunzipSync } from "node:zlib";
 import assert from "node:assert/strict";
 import { createApp } from "../src/app.js";
 import { config } from "../src/config.js";
 
 /** Live voice and video on connections that are slow or break off for a moment. */
-let server, db, base;
+let server, base;
 const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 async function call(who, path, { body, raw, method = body || raw ? "POST" : "GET", signal } = {}) {
@@ -62,7 +60,7 @@ async function watch(who, at, after, more = "") {
 }
 
 before(async () => {
-  ({ server, db } = createApp({ dataDir: mkdtempSync(join(tmpdir(), "soulbeat-live-")), reach: { key: "k" } }));
+  ({ server } = createApp({ dataDir: mkdtempSync(join(tmpdir(), "soulbeat-live-")), reach: { key: "k" } }));
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
   base = `http://127.0.0.1:${server.address().port}`;
 });
@@ -195,31 +193,4 @@ test("the camera hears that the other side cannot keep up", async () => {
   await wait(400);
   await call(b, `${at}/call/leave`, { body: {} });
   assert.ok(await send(5) < 200);
-});
-
-test("the player of a safety recording stays close to what happens, also after an hour", async () => {
-  const { a, b, at } = await pair();
-  await call(a, "/v1/safety/contacts", { method: "PUT", body: { viewers: [b.id], roomId: at.split("/").at(-1) } });
-  const { item } = await call(a, "/v1/safety", { body: {} });
-  const piece = (seq, ms, head = 0) => call(a, `/v1/safety/${item.id}/segment?track=front&seq=${seq}&ms=${ms}&head=${head}`, { raw: Buffer.from("film") });
-  await piece(0, 0, 1);
-  for (const [seq, ms] of [[1, 1_033], [2, 967], [3, 1_100]]) await piece(seq, ms);
-  const { ticket } = await call(b, `/v1/safety/${item.id}/ticket`);
-  const list = (headers) => new Promise((resolve, reject) => {
-    get(`${base}/v1/safety-stream/${ticket}/front.m3u8`, { headers }, async (res) => {
-      const parts = [];
-      for await (const part of res) parts.push(part);
-      resolve({ data: Buffer.concat(parts), encoding: res.headers["content-encoding"] });
-    }).on("error", reject);
-  });
-  // Players stay three times this far behind, and it counts in whole seconds, rounded to the nearest.
-  assert.match((await list({})).data.toString(), /#EXT-X-TARGETDURATION:1\n/);
-
-  const add = db.prepare("INSERT INTO sos_segments (sos_id, track, seq, head, ms, at) VALUES (?, 'front', ?, 0, 1033, ?)");
-  for (let seq = 4; seq < 3_600; seq += 1) add.run(item.id, seq, Date.now());
-  // The player fetches the whole list every second.
-  const plain = await list({}), small = await list({ "accept-encoding": "gzip, deflate" });
-  assert.deepEqual([plain.encoding, small.encoding], [undefined, "gzip"]);
-  assert.ok(small.data.length * 5 < plain.data.length, `${small.data.length} of ${plain.data.length} bytes`);
-  assert.equal(gunzipSync(small.data).toString(), plain.data.toString());
 });

@@ -146,19 +146,13 @@ test("deleting an account takes everything the person sent, and leaves what the 
   for (const table of ["rooms", "events", "notes", "room_people"]) assert.equal(db.prepare(`SELECT count(*) AS count FROM ${table} WHERE ${table === "rooms" ? "id" : "room_id"} = ?`).get(room).count, 0, table);
 });
 
-test("a room goes when the last person leaves it, but a safety recording stays with its owner", async () => {
+test("a room goes when the last person leaves it", async () => {
   const { a, b, room } = await pair();
   const picture = (await call(b, `/v1/rooms/${room}/media?text=x`, undefined, { method: "POST", raw: PNG, type: "image/png" })).item.id;
-  await call(a, "/v1/safety/contacts", { viewers: [b.id] }, { method: "PUT" });
-  const sos = (await call(a, "/v1/safety", {})).item.id;
-  await call(a, `/v1/safety/${sos}/segment?track=mic&seq=0&ms=1000&head=1`, undefined, { method: "POST", raw: M4A });
-  await call(a, `/v1/safety/${sos}/end`, {});
   await call(b, `/v1/rooms/${room}/leave`, {});
   assert.equal(filesWith(picture).length, 1);
   await call(a, `/v1/rooms/${room}/leave`, {});
   assert.deepEqual([filesWith(picture), db.prepare("SELECT 1 FROM rooms WHERE id = ?").get(room)], [[], undefined]);
-  assert.deepEqual((await call(a, "/v1/safety")).items.map((item) => item.id), [sos]);
-  assert.ok(filesWith(sos).length > 1);
 });
 
 test("a deleted drawing leaves no lines in the event log", async () => {

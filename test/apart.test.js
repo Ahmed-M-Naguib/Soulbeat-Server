@@ -79,9 +79,6 @@ async function fill(a, b, room, word) {
   ok(await call(a, `${at}/messages`, { text: `${word} message`, voice: made.sound }));
   ok(await call(a, `${at}/canvas`, { type: "stamp", stampId: "s", emoji: "🌙", x: 0.5, y: 0.5 }));
   made.drawing = ok(await call(a, `${at}/drawings`, { title: `${word} drawing` })).drawing.id;
-  ok(await put(a, "/v1/safety/contacts", { viewers: [b.id] }));
-  made.sos = ok(await call(a, "/v1/safety", {})).item.id;
-  ok(await call(a, `/v1/safety/${made.sos}/place`, { latitude: 1, longitude: 2 }));
   return made;
 }
 
@@ -91,7 +88,6 @@ async function lookAround(who, them, room, made) {
   const looks = [
     ...["", "/events?after=0", "/poll?after=0", "/stream?after=0", "/invites", "/canvas", "/drawings", "/notes", "/reminders", "/stickers", "/tunes", "/media", "/voice", "/receipts", "/live", "/live/chunks?after=0", "/call", "/call/chunks?after=0"].map((path) => at + path),
     `/v1/drawings/${made.drawing}`, `/v1/stickers/${made.sticker}`, `/v1/tunes/${made.tune}`, `/v1/media/${made.media}`, `/v1/media/${made.media}/marks`, `/v1/voice/${made.voice}`, `/v1/sounds/${made.sound}`,
-    `/v1/safety/${made.sos}`, `/v1/safety/${made.sos}/ticket`,
   ];
   for (const path of looks) {
     const { status } = await call(who, path);
@@ -102,7 +98,6 @@ async function lookAround(who, them, room, made) {
     ["PATCH", at], ["PATCH", `/v1/notes/${made.note}`], ["DELETE", `/v1/notes/${made.note}`], ["POST", `/v1/notes/${made.note}/items`],
     ["PATCH", `/v1/reminders/${made.reminder}`], ["DELETE", `/v1/reminders/${made.reminder}`], ["POST", `/v1/reminders/${made.reminder}/complete`], ["POST", `/v1/reminders/${made.reminder}/snooze`], ["PATCH", `/v1/notes/${made.note}/items/${made.item}`], ["DELETE", `/v1/notes/${made.note}/items/${made.item}`], ["POST", `/v1/invites/${made.code}/revoke`],
     ["POST", `/v1/drawings/${made.drawing}/open`], ["DELETE", `/v1/drawings/${made.drawing}`], ["DELETE", `/v1/stickers/${made.sticker}`], ["DELETE", `/v1/tunes/${made.tune}`], ["DELETE", `/v1/media/${made.media}`], ["DELETE", `/v1/voice/${made.voice}`],
-    ["POST", `/v1/safety/${made.sos}/end`], ["POST", `/v1/safety/${made.sos}/felt`], ["POST", `/v1/safety/${made.sos}/place`], ["POST", `/v1/safety/${made.sos}/declined`], ["POST", `/v1/safety/${made.sos}/segment?track=mic&seq=0`], ["DELETE", `/v1/safety/${made.sos}`],
   ];
   for (const [method, path] of changes) {
     const { status } = await call(who, path, method === "DELETE" ? undefined : { kind: "heart", title: "x", text: "x", body: "x", phrase: "here", type: "clear", roomId: room }, { method });
@@ -118,9 +113,7 @@ async function lookAround(who, them, room, made) {
     assert.equal((await call(who, "/v1/health/consent", { partnerId: other.id, metric: "steps", granted: true })).status, 403);
     assert.equal((await put(who, "/v1/nearness/share", { partnerId: other.id, on: true })).status, 403);
     assert.equal((await put(who, "/v1/voice-mutes", { userId: other.id, muted: true })).status, 400);
-    assert.deepEqual((await put(who, "/v1/safety/contacts", { viewers: [other.id], roomId: room })).viewers, []);
   }
-  assert.deepEqual((await call(who, "/v1/safety")).items, []);
   assert.ok(!(await call(who, "/v1/rooms")).rooms.some((one) => one.id === room));
 }
 
@@ -138,9 +131,9 @@ test("someone from another room finds nothing, even with every address in hand",
   await lookAround(await person("Eve"), [a, b], one, madeOne);
   // Another couple that shares just as much does not get mixed in either.
   const seen = [];
-  for (const path of ["/v1/rooms", "/v1/me", "/v1/me/export", "/v1/safety", "/v1/circle", "/v1/palette", "/v1/blocks", `/v1/care?partnerId=${d.id}`, `/v1/body?ownerId=${d.id}`, `/v1/rooms/${two}/events?after=0`, `/v1/rooms/${two}/notes`, `/v1/rooms/${two}/media`]) seen.push((await call(c, path)).text);
+  for (const path of ["/v1/rooms", "/v1/me", "/v1/me/export", "/v1/circle", "/v1/palette", "/v1/blocks", `/v1/care?partnerId=${d.id}`, `/v1/body?ownerId=${d.id}`, `/v1/rooms/${two}/events?after=0`, `/v1/rooms/${two}/notes`, `/v1/rooms/${two}/media`]) seen.push((await call(c, path)).text);
   const all = seen.join("\n");
-  assert.ok(all.includes("Sunword") && all.includes(madeTwo.sos));
+  assert.ok(all.includes("Sunword") && all.includes(madeTwo.note));
   for (const secret of ["Moonword", a.id, b.id, one, ...Object.values(madeOne)]) assert.ok(!all.includes(secret), secret);
   // What belongs to the other room cannot be used in one's own, and heartbeats go only to one's own.
   await call(c, `/v1/rooms/${two}/messages`, { text: "Hi", art: `sticker:${madeOne.sticker}`, voice: madeOne.sound });
@@ -157,10 +150,7 @@ test("after parting, neither keeps what the other shared", async () => {
   const room = await pair(a, b), made = await fill(a, b, room, "Moonword");
   assert.equal((await call(a, `/v1/health/summary?ownerId=${b.id}&day=${today}`)).summary.steps, 7_777);
   assert.equal((await call(a, `/v1/care?partnerId=${b.id}`)).alerts.length, 1);
-  assert.equal((await call(b, "/v1/safety")).items.length, 1);
   assert.equal((await inRoom(a, room, b)).nearness.meters, 50);
-  const { ticket } = await call(b, `/v1/safety/${made.sos}/ticket`);
-  assert.equal((await call(null, `/v1/safety-stream/${ticket}/mic.m3u8`)).status, 200);
 
   // Removed while the app is open: the open connections go quiet at once.
   const live = await listen(b, room), left = codeFor(b, room), poll = call(b, `/v1/rooms/${room}/poll?after=999999`);
@@ -170,7 +160,6 @@ test("after parting, neither keeps what the other shared", async () => {
   const before = live.heard.length;
   await call(a, `/v1/rooms/${room}/reactions`, { kind: "kiss" });
   await call(a, `/v1/rooms/${room}/notes`, { title: "Only for me" });
-  await call(a, `/v1/safety/${made.sos}/place`, { latitude: 3, longitude: 4 });
   await wait(150);
   live.close();
   assert.deepEqual(live.heard.slice(before).map((event) => event.type).filter((type) => type !== "member.left"), []);
@@ -179,10 +168,8 @@ test("after parting, neither keeps what the other shared", async () => {
   assert.deepEqual((await call(a, `/v1/rooms/${room}/live`)).live.participants, []);
 
   await lookAround(b, [a], room, made);
-  assert.equal((await call(null, `/v1/safety-stream/${ticket}/mic.m3u8`)).status, 404);
   assert.equal((await call(a, `/v1/health/summary?ownerId=${b.id}&day=${today}`)).summary, null);
   assert.deepEqual((await call(a, `/v1/care?partnerId=${b.id}`)).alerts, []);
-  assert.deepEqual((await call(a, "/v1/safety/contacts")).viewers, []);
   for (const who of [a, b]) {
     const { summariesReceived, summariesShared, consents, distanceSharedWith, position } = await call(who, "/v1/me/export");
     assert.deepEqual([summariesReceived, summariesShared, consents, distanceSharedWith, position], [[], [], [], [], null]);
@@ -192,7 +179,6 @@ test("after parting, neither keeps what the other shared", async () => {
   // Together again in a new room, everything has to be allowed again.
   await pair(a, b);
   assert.equal((await call(a, `/v1/health/summary?ownerId=${b.id}&day=${today}`)).summary, null);
-  assert.deepEqual((await call(b, "/v1/safety")).items, []);
 });
 
 test("an old room stays with the two who shared it", async () => {
@@ -230,10 +216,8 @@ test("a person in two rooms is two different people to them", async () => {
   await call(me, `/v1/rooms/${one}/live/join`, { device: "phone" });
   await call(me, `/v1/rooms/${one}/call/join`, { device: "phone" });
   await call(me, `/v1/rooms/${one}/reactions`, { kind: "kiss" });
-  await wait(900); // Places are told at most once a second.
-  await call(me, `/v1/safety/${made.sos}/place`, { latitude: 3, longitude: 4 });
   await wait(100);
-  assert.ok(atB.heard.some((event) => event.type === "sos.moved"));
+  assert.ok(atB.heard.some((event) => event.type === "reaction"));
   // Not even that something is going on.
   assert.deepEqual(atC.heard.filter((event) => event.type !== "member.joined" && !(event.type === "presence" && event.payload.state === "offline")), []);
   assert.ok(!JSON.stringify(atC.heard).includes(one));
@@ -245,13 +229,6 @@ test("a person in two rooms is two different people to them", async () => {
   assert.equal((await inRoom(c, two, me)).presence.state, "online");
   assert.notEqual((await inRoom(b, one, me)).presence.state, "online");
   assert.equal(typeof (await inRoom(b, one, me)).presence.lastSeenAt, "number");
-
-  // The alert belongs to one room, for the person themselves too.
-  const listed = async (who, room) => (await call(who, `/v1/safety?roomId=${room}`)).items.map((item) => item.id);
-  await call(me, `/v1/safety/${made.sos}/end`, {});
-  assert.deepEqual([await listed(b, one), await listed(me, one), await listed(me, two), await listed(c, two)], [[made.sos], [made.sos], [], []]);
-  assert.deepEqual((await put(me, "/v1/safety/contacts", { viewers: [b.id, c.id] })).viewers, [b.id]);
-  assert.deepEqual((await put(me, "/v1/safety/contacts", { viewers: [b.id, c.id], roomId: two })).viewers, [c.id]);
 
   // Spoken words can be in the circle for both, but only who got them can hear them.
   assert.equal((await call(b, `/v1/sounds/${made.sound}`)).status, 200);

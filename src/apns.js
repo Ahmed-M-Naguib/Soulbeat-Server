@@ -141,51 +141,49 @@ export function createPushSender({ db, now, appleKey, pause = (ms) => new Promis
     return false;
   }
 
-  function mayDisturb(userId, loud) {
+  /** `asked` is for a test that the person wants right now: it comes in quiet times too. */
+  function mayDisturb(userId, asked = false) {
     const user = db.prepare("SELECT availability FROM users WHERE id = ?").get(userId);
-    if (!user || (!loud && ["quiet", "hidden"].includes(user.availability))) return false;
-    // A phone that is recording for its owner's safety must stay silent. An alert of someone else gets through
-    // while the person only tries the button out, and when nothing has come from their own phone for a while.
-    return !db.prepare("SELECT 1 FROM sos WHERE user_id = ? AND ended_at IS NULL AND (? = 0 OR (practice = 0 AND last_at > ?))").get(userId, loud ? 1 : 0, now() - 5 * MINUTE);
+    return Boolean(user) && (asked || !["quiet", "hidden"].includes(user.availability));
   }
 
   /**
-   * Rings like a phone call on the iPhones where that is on for `kind` ("live", "video", or "sos").
+   * Rings like a phone call on the iPhones where that is on for `kind` ("live" or "video").
    * Returns the devices that ring, so they do not get a notification as well.
-   * `loud` is for safety alerts: they ring in quiet times too. `skip` says on which devices the app is open.
    */
-  async function ring(userId, { room, from, name, kind, sos, practice, loud = false, skip = () => false }) {
-    if (!enabled() || !mayDisturb(userId, loud)) return [];
+  async function ring(userId, { room, from, name, kind }) {
+    if (!enabled() || !mayDisturb(userId)) return [];
     const devices = db.prepare("SELECT * FROM devices WHERE user_id = ? AND kind = 'calls'").all(userId)
-      .filter((device) => device.rings?.split(",").includes(kind) && (loud || !isQuiet(device.quiet, now())) && !skip(device.device));
+      .filter((device) => device.rings?.split(",").includes(kind) && !isQuiet(device.quiet, now()));
     const rung = await Promise.all(devices.map(async (device) => {
       // Too late is worse than never: nobody wants a call that is already over.
       const headers = { "apns-push-type": "voip", "apns-priority": "10", "apns-expiration": String(Math.floor(now() / 1000) + 30) };
-      return await deliver(device, headers, { aps: {}, room, from, name, call: kind, ...(sos ? { sos } : {}), ...(practice ? { practice: true } : {}) }, loud ? [0, 1_500] : [0]).catch(() => false) ? device.device : null;
+      return await deliver(device, headers, { aps: {}, room, from, name, call: kind }, [0]).catch(() => false) ? device.device : null;
     }));
     return rung.filter(Boolean);
   }
 
   /**
-   * Tells one person. `loud` is for safety alerts: they arrive in quiet times too, and never with a sound that the person chose for messages.
+   * Tells one person.
    * The text passes through Apple, so it holds no words, places, or health values. `room` and `revision`
    * let the device ask this server for the rest before it shows the notification.
    */
-  async function notify(userId, { title, body, page = "us", urgent = false, loud = false, room, revision, type, without = [] }) {
+  async function notify(userId, { title, body, page = "us", urgent = false, room, revision, type, without = [] }) {
     if (!enabled()) return { delivered: false, reason: "no_key" };
-    if (!mayDisturb(userId, loud)) return { delivered: false, reason: "quiet" };
-    const devices = appsOf(userId).filter((device) => (loud || !isQuiet(device.quiet, now())) && !without.includes(device.device));
+    const asked = type === "test";
+    if (!mayDisturb(userId, asked)) return { delivered: false, reason: "quiet" };
+    const devices = appsOf(userId).filter((device) => (asked || !isQuiet(device.quiet, now())) && !without.includes(device.device));
     const results = await Promise.all(devices.map((device) => deliver(device, {
       "apns-push-type": "alert", "apns-priority": "10",
-      // After a few minutes, "is talking live" is no longer true. A safety alert is worth waiting for.
-      "apns-expiration": String(Math.floor(now() / 1000) + (loud ? 24 * 3600 : ["live.joined", "call.joined"].includes(type) ? 180 : 12 * 3600)),
+      // After a few minutes, "is talking live" is no longer true.
+      "apns-expiration": String(Math.floor(now() / 1000) + (["live.joined", "call.joined"].includes(type) ? 180 : 12 * 3600)),
       // iPhone and watch get the same one, and the system shows it only once.
-      ...(revision ? { "apns-collapse-id": `${loud ? "sos" : "news"}-${revision}` } : {}),
+      ...(revision ? { "apns-collapse-id": `news-${revision}` } : {}),
     }, {
       aps: {
-        alert: { title, body }, sound: (!loud || type === "test") && device.sound || "default", "mutable-content": 1, "thread-id": loud ? "safety" : room || "soulbeat",
+        alert: { title, body }, sound: device.sound || "default", "mutable-content": 1, "thread-id": room || "soulbeat",
         ...(["reaction", "attention", "haptic", "tap", "message", "media.added", "voice"].includes(type) ? { category: "news" } : {}),
-        ...(loud || (urgent && device.time_sensitive) ? { "interruption-level": "time-sensitive" } : {}),
+        ...(urgent && device.time_sensitive ? { "interruption-level": "time-sensitive" } : {}),
       },
       page, room, revision, type,
     }).catch(() => false)));

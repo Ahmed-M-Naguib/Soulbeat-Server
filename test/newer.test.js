@@ -9,7 +9,6 @@ import { createNews } from "../src/news.js";
 import { createApp } from "../src/app.js";
 import { openDatabase } from "../src/db.js";
 import { runRetention } from "../src/retention.js";
-import { createSafety } from "../src/safety.js";
 import { openVault } from "../src/vault.js";
 
 let server, base, dataDir;
@@ -237,101 +236,6 @@ test("a recorded conversation is a longer voice message", async () => {
   assert.equal((await call(`/v1/voice/${clip.id}`, { token: b.token })).data.length, 3_000_000);
 });
 
-test("safety: pieces are kept at once, and only the chosen person can see them", async () => {
-  const { a, b, room } = await pair();
-  const eve = await person("Eve");
-  const start = (body = {}) => call("/v1/safety", { method: "POST", token: a.token, body });
-  assert.equal((await start()).status, 409);
-  await call("/v1/safety/contacts", { method: "PUT", token: a.token, body: { viewers: [b.id, eve.id, a.id] } });
-  assert.deepEqual((await call("/v1/safety/contacts", { token: a.token })).payload.viewers, [b.id]);
-  const { item } = (await start()).payload;
-  const at = `/v1/safety/${item.id}`;
-  const told = (await events(room, b)).filter((event) => event.type === "sos.started");
-  assert.deepEqual([told.length, told[0].payload.sosId, told[0].payload.to], [1, item.id, b.id]);
-  const piece = (track, seq, text, head = 0) => call(`${at}/segment?track=${track}&seq=${seq}&ms=${head ? 0 : 1000}&head=${head}`, { method: "POST", token: a.token, raw: text });
-  await piece("front", 0, "HEAD", 1);
-  await piece("front", 1, "one");
-  assert.equal((await piece("front", 1, "again")).status, 201);
-  // Felt by the one in danger with the next answer, once.
-  await call(`${at}/felt`, { method: "POST", token: b.token, body: { phrase: "here" } });
-  assert.deepEqual((await call(`${at}/place`, { method: "POST", token: a.token, body: { latitude: 52.5, longitude: 13.4, accuracy: 8, battery: 0.4 } })).payload.felt, ["here"]);
-  assert.deepEqual((await piece("front", 2, "two")).payload.felt, []);
-  // Started again after a crash: it goes on where it was.
-  assert.deepEqual((await start()).payload.next, { front: 3, back: 0, mic: 0 });
-  const seen = (await call(at, { token: b.token })).payload;
-  assert.deepEqual([seen.places.length, seen.places[0].latitude, seen.item.battery, seen.item.tracks[0].ms], [1, 52.5, 0.4, 2000]);
-  const { ticket } = (await call(`${at}/ticket`, { token: b.token })).payload;
-  // Also from outside, without the server key.
-  const list = await call(`/v1/safety-stream/${ticket}/front.m3u8`, { headers: { "x-forwarded-for": "1.2.3.4" } });
-  assert.match(list.data.toString(), /#EXT-X-MAP:URI="front\/0\.m4s"\n#EXTINF:1\.000,\nfront\/1\.m4s\n#EXTINF:1\.000,\nfront\/2\.m4s\n$/);
-  assert.equal((await call(`/v1/safety-stream/${ticket}/front/1.m4s`)).data.toString(), "one");
-  assert.equal((await call(`/v1/safety-stream/${ticket}/front.mp4`)).data.toString(), "HEADonetwo");
-  assert.ok(!readFileSync(join(dataDir, "sos", item.id, "front-1.m4s")).includes("one"));
-  assert.equal((await call("/v1/safety-stream/wrong/front.m3u8")).status, 404);
-  for (const [who, path, method] of [[eve, at, "GET"], [eve, `${at}/ticket`, "GET"], [eve, `${at}/felt`, "POST"]]) assert.equal((await call(path, { method, token: who.token })).status, 404);
-  assert.equal((await call(`${at}/end`, { method: "POST", token: b.token })).status, 403);
-  // Whoever took the phone cannot delete it at once.
-  assert.equal((await call(at, { method: "DELETE", token: a.token })).status, 409);
-  await call(`${at}/end`, { method: "POST", token: a.token });
-  assert.equal((await call(at, { method: "DELETE", token: a.token })).status, 409);
-  assert.equal((await piece("front", 3, "late")).status, 409);
-  // Blocking ends every right to look, also with an address from before.
-  await call("/v1/blocks", { method: "POST", token: a.token, body: { userId: b.id } });
-  assert.equal((await call(at, { token: b.token })).status, 404);
-  assert.equal((await call(`/v1/safety-stream/${ticket}/front.m3u8`)).status, 404);
-});
-
-test("safety: a phone that goes silent is noticed, and a practice does not alarm anyone else", async () => {
-  const folder = mkdtempSync(join(tmpdir(), "soulbeat-sos-"));
-  const db = openDatabase(folder);
-  let time = 1_000_000;
-  const told = [], alarms = [];
-  db.prepare("INSERT INTO users (id, display_name, created_at) VALUES ('a', 'A', 1), ('b', 'B', 1)").run();
-  const safety = createSafety({
-    db, dataDir: folder, now: () => time, allow: () => true, blockedEitherWay: () => false, sharedRoom: () => "room", publishTo() {},
-    appendEvent: (room, actor, type) => told.push(type), alerts: { alert: async (what) => { alarms.push(what); return true; }, server: () => "https://ntfy.sh" },
-  });
-  const run = async (method, path, body, as = "a") => {
-    let answer;
-    const req = (async function* () { yield Buffer.from(JSON.stringify(body || {})); })();
-    const res = { writeHead() {}, end(text) { answer = JSON.parse(text); } };
-    await safety.handle({ req, res, method, path, url: new URL(path, "http://x"), user: { id: as } });
-    return answer;
-  };
-  await run("PUT", "/v1/safety/contacts", { viewers: ["b"] });
-  const { topic } = await run("POST", "/v1/safety/outside", {}, "b");
-  assert.match(topic, /^sb[0-9a-f]{32}$/);
-  assert.equal((await run("POST", "/v1/safety/outside", {}, "b")).topic, topic);
-  assert.equal((await run("GET", "/v1/safety/outside", {}, "a")).topic, null);
-  await run("POST", "/v1/safety", { practice: true });
-  assert.deepEqual(alarms.splice(0), [{ kind: "practice", topics: [topic] }]);
-  const { item } = await run("POST", "/v1/safety", {});
-  assert.deepEqual(alarms.splice(0), [{ kind: "started", topics: [topic] }]);
-  assert.deepEqual(told.splice(0), ["sos.started", "sos.ended", "sos.started"]);
-  time += 30_000;
-  safety.sweep();
-  safety.sweep();
-  assert.deepEqual(told.splice(0), ["sos.silent"]);
-  assert.deepEqual(alarms.splice(0).map((alarm) => alarm.kind), ["silent"]);
-  // Again and again, until the other person looks.
-  for (let again = 0; again < 2; again += 1) { time += 50_000; safety.sweep(); safety.sweep(); }
-  assert.deepEqual(alarms.splice(0).map((alarm) => alarm.kind), ["started", "started"]);
-  await run("GET", `/v1/safety/${item.id}`, null, "b");
-  time += 50_000;
-  safety.sweep();
-  assert.deepEqual(alarms, []);
-  time += 13 * 60 * 60_000;
-  safety.sweep();
-  assert.deepEqual(told.splice(0), ["sos.ended"]);
-  // Nobody said that all is well, so the message must not sound like it.
-  assert.deepEqual(alarms.splice(0), [{ kind: "unconfirmed", topics: [topic] }]);
-  const second = (await run("POST", "/v1/safety", {})).item;
-  assert.equal((await run("POST", `/v1/safety/${second.id}/end`, { reason: "closed" })).item.confirmed, false);
-  const third = (await run("POST", "/v1/safety", {})).item;
-  assert.equal((await run("POST", `/v1/safety/${third.id}/end`, {})).item.confirmed, true);
-  assert.deepEqual(alarms.map((alarm) => alarm.kind), ["started", "unconfirmed", "started", "ended"]);
-});
-
 test("news for a closed app goes out without names, not during quiet hours, and not too often", async () => {
   const db = openDatabase(mkdtempSync(join(tmpdir(), "soulbeat-news-")));
   let time = Date.UTC(2026, 11, 28, 12);
@@ -340,7 +244,7 @@ test("news for a closed app goes out without names, not during quiet hours, and 
   db.prepare("INSERT INTO sos_outside (user_id, topic) VALUES ('b', 'secret')").run();
   const tellNews = createNews({ db, now: () => time, alerts: { tell: async (topic, what) => { sent.push([topic, what]); } } });
   assert.equal(tellNews("c", "message"), false);
-  assert.equal(tellNews("b", "sos.started"), false);
+  assert.equal(tellNews("b", "drawing.saved"), false);
   // Who and how much is only said once the person it is about has agreed to it.
   const still = { kind: "still", reading: 125, value: 120 };
   const agreed = db.prepare("UPDATE users SET terms_version = ? WHERE id = 'c'");
@@ -351,10 +255,6 @@ test("news for a closed app goes out without names, not during quiet hours, and 
   assert.deepEqual([tellNews("b", "message"), tellNews("b", "message"), tellNews("b", "voice")], [true, false, true]);
   time += 61_000;
   assert.equal(tellNews("b", "message"), true);
-  db.prepare("INSERT INTO sos (id, user_id, viewers, started_at, last_at) VALUES ('s', 'b', '[]', 1, 1)").run();
-  time += 61_000;
-  assert.equal(tellNews("b", "message"), false, "nothing rings on a phone that records for safety");
-  db.prepare("UPDATE sos SET ended_at = 2").run();
   const quiet = db.prepare("UPDATE sos_outside SET quiet = ?");
   quiet.run(JSON.stringify({ from: 12, until: 15, zone: "Europe/Berlin" }));
   time += 61_000;
@@ -366,21 +266,26 @@ test("news for a closed app goes out without names, not during quiet hours, and 
   assert.ok(count > 100 && count < 180, String(count));
 });
 
-test("a safety alert goes to those who were chosen, without saying who", async () => {
-  const folder = mkdtempSync(join(tmpdir(), "soulbeat-alert-"));
-  const sent = [];
-  const { alert } = createAlerts({ dataDir: folder, pause: async () => {}, send: async (url, options) => { sent.push([url, options]); return { ok: !url.endsWith("/bad") }; } });
-  // An address for all alerts, from older versions, would tell one room about another.
-  writeFileSync(join(folder, "settings.json"), JSON.stringify({ alertUrls: ["https://ntfy.sh/x"] }));
-  assert.equal(await alert({ everyone: true }), true);
-  assert.equal(sent.length, 0);
-  await alert({ topics: ["one"] });
-  assert.deepEqual(sent.map(([url]) => url), ["https://ntfy.sh/one"]);
-  assert.equal(sent[0][1].headers.priority, "urgent");
+test("each person can have an address of their own for news, and only that one is told", async () => {
+  const { a, b } = await pair();
+  const at = "/v1/safety/outside", mine = async (who, method = "GET", body) => (await call(at, { method, token: who.token, body })).payload;
+  assert.equal((await mine(a)).topic, null);
+  assert.equal((await call(`${at}/test`, { method: "POST", token: a.token, body: {} })).status, 404);
+  const { topic } = await mine(a, "POST", {});
+  assert.match(topic, /^sb[0-9a-f]{32}$/);
+  assert.equal((await mine(a, "POST", {})).topic, topic);
+  assert.equal((await mine(b)).topic, null);
+  assert.deepEqual(await mine(a, "PATCH", { heard: true, everything: false }), { server: "https://ntfy.sh", topic, everything: false, heard: true });
+  assert.equal((await mine(a, "DELETE")).topic, null);
+
+  const folder = mkdtempSync(join(tmpdir(), "soulbeat-alert-")), sent = [];
+  const { tell } = createAlerts({ dataDir: folder, pause: async () => {}, send: async (url, options) => { sent.push([url, options]); return { ok: !url.endsWith("/bad") }; } });
+  assert.equal(await tell("one", { text: "Hi", page: "us" }), true);
+  assert.deepEqual([sent.length, sent[0][0], sent[0][1].headers.priority, sent[0][1].headers.click], [1, "https://ntfy.sh/one", "default", "soulbeat://open/us"]);
   sent.length = 0;
   writeFileSync(join(folder, "settings.json"), JSON.stringify({ alertServer: "https://push.example/" }));
-  assert.equal(await alert({ kind: "practice", topics: ["bad"] }), false);
-  assert.deepEqual([sent.length, sent[0][0], sent[0][1].headers.priority], [3, "https://push.example/bad", "default"]);
+  assert.equal(await tell("bad", { text: "Hi", page: "us", urgent: true }), false);
+  assert.deepEqual([sent.length, sent[0][0], sent[0][1].headers.priority], [2, "https://push.example/bad", "high"]);
 });
 
 test("a request that is sent again counts once", async () => {

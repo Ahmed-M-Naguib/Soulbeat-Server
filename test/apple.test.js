@@ -136,27 +136,20 @@ test("widgets are told at once about a feeling, and not too often about the rest
   assert.deepEqual(pushes.map((item) => [item.token, item.kind, item.priority]).sort(), [["app", "background", "5"], ["wrist", "background", "5"]]);
 });
 
-test("quiet times hold back everything but a real safety alert", async () => {
-  const { pair, register, call, kiss, db } = await start();
+test("quiet times hold back everything but a test that the person asks for", async () => {
+  const { pair, register, call, kiss } = await start();
   const { a, b, room } = await pair();
-  await register(b, { token: "sleeping", quiet: { from: 0, until: 0, zone: "UTC" } });
-  const alerts = () => pushes.filter((item) => item.kind === "alert").map((item) => [item.type, item.aps["interruption-level"]]);
+  const always = { from: 0, until: 0, zone: "UTC" };
+  await register(b, { token: "sleeping", device: "phone", quiet: always });
+  // An app from before asks for a kind of ringing that does not exist any more.
+  await register(b, { token: "bell", device: "phone", kind: "calls", rings: ["sos", "live"], quiet: always });
   await kiss(a, room);
-  await call("/v1/safety/contacts", { method: "PUT", token: a.token, body: { viewers: [b.id] } });
-  const { item } = await call("/v1/safety", { method: "POST", token: a.token, body: { practice: true } });
-  await call(`/v1/safety/${item.id}/end`, { method: "POST", token: a.token, body: {} });
+  await call(`/v1/rooms/${room}/attention`, { method: "POST", token: a.token, body: {} });
+  await call(`/v1/rooms/${room}/live/join`, { method: "POST", token: a.token, body: {} });
   await wait(150);
-  assert.deepEqual(alerts(), []);
-  await call("/v1/safety", { method: "POST", token: a.token, body: {} });
-  await wait(150);
-  assert.deepEqual(alerts(), [["sos.started", "time-sensitive"]]);
-  // Someone who is recording for their own safety hears nothing at all.
-  pushes.length = 0;
-  await register(a, { token: "hidden" });
-  await kiss(b, room);
-  await wait(150);
-  assert.deepEqual(alerts(), []);
-  assert.equal(db.prepare("SELECT count(*) AS n FROM devices WHERE token = 'hidden'").get().n, 1);
+  assert.deepEqual(pushes.filter((item) => ["alert", "voip"].includes(item.kind)), []);
+  assert.equal((await call("/v1/devices/test", { method: "POST", token: b.token })).ok, true);
+  assert.deepEqual(pushes.filter((item) => item.kind === "alert").map((item) => item.type), ["test"]);
 });
 
 test("a token that Apple no longer knows is forgotten, and a new one replaces the old", async () => {
@@ -223,7 +216,7 @@ test("a server for everyone needs no key, but a real sign-in", async () => {
   assert.equal((await call("/v1/auth/apple", { method: "POST", headers: from("3.3.3.3"), body: {} })).status, 400);
 });
 
-test("each device has the sound it chose, but a safety alert never does", async () => {
+test("each device has the sound it chose", async () => {
   const { pair, register, kiss, call } = await start();
   const { a, b, room } = await pair();
   await register(b, { token: "phone", sound: "own-1798460000.wav" });
@@ -233,10 +226,6 @@ test("each device has the sound it chose, but a safety alert never does", async 
   await wait(200);
   const sound = (token) => pushes.filter((push) => push.token === token && push.kind === "alert").at(-1).aps.sound;
   assert.deepEqual([sound("phone"), sound("watch"), sound("odd")], ["own-1798460000.wav", "default", "default"]);
-  await call("/v1/safety/contacts", { method: "PUT", token: a.token, body: { viewers: [b.id] } });
-  assert.equal((await call("/v1/safety", { method: "POST", token: a.token, body: {} })).status, 201);
-  await wait(200);
-  assert.equal(sound("phone"), "default");
 });
 
 test("live voice and video ring like a call only where that is turned on", async () => {
@@ -279,37 +268,4 @@ test("quiet mode and an open app keep a call from ringing", async () => {
     await wait(150);
     assert.equal(pushes.filter((one) => one.kind === "voip").length, rings);
   }
-});
-
-test("a safety alert rings like a call, in quiet times too, until the person hangs up or it ends", async () => {
-  const { call, pair, register, db } = await start({ dataDir: folder() });
-  const { a, b, room } = await pair();
-  const always = { from: 0, until: 0, zone: "UTC" };
-  await register(b, { token: "app", device: "phone", quiet: always });
-  await register(b, { token: "bell", device: "phone", kind: "calls", rings: ["sos"], quiet: always });
-  await call("/v1/safety/contacts", { method: "PUT", token: a.token, body: { viewers: [b.id] } });
-  const go = async (practice) => {
-    pushes.length = 0;
-    const { item } = await call("/v1/safety", { method: "POST", token: a.token, body: { practice } });
-    await wait(200);
-    return item.id;
-  };
-  const bells = () => pushes.filter((one) => one.kind === "voip");
-
-  // Live voice was not asked for, and a practice respects quiet times.
-  await call(`/v1/rooms/${room}/live/join`, { method: "POST", token: a.token, body: {} });
-  await call(`/v1/safety/${await go(true)}/end`, { method: "POST", token: a.token, body: {} });
-  assert.equal(bells().length, 0);
-
-  const sos = await go(false);
-  const { room: where, from, name, call: kind, sos: about, practice } = bells()[0];
-  assert.deepEqual([bells().length, where, from, name, kind, about, practice], [1, room, a.id, "Ann", "sos", sos, undefined]);
-  assert.ok(pushes.some((one) => one.token === "app" && one.kind === "alert"), "the notification comes as well");
-  assert.equal((await call(`/v1/safety/${sos}/declined`, { method: "POST", token: b.token, body: {} })).status, 200);
-  await call(`/v1/safety/${sos}/end`, { method: "POST", token: a.token, body: {} });
-
-  // Someone who records for their own safety stays silent.
-  db.prepare("INSERT INTO sos (id, user_id, viewers, practice, started_at, last_at) VALUES ('own', ?, '[]', 0, ?, ?)").run(b.id, Date.now(), Date.now());
-  await go(false);
-  assert.equal(bells().length, 0);
 });

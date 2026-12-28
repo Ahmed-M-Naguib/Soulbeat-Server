@@ -22,7 +22,7 @@ import { createReceipts } from "./receipts.js";
 import { runRetention } from "./retention.js";
 import { forgetEmptyRooms, forgetEventsOfGone, forgetFiles } from "./forget.js";
 import { createPalettes } from "./palette.js";
-import { createSafety } from "./safety.js";
+import { createOutside } from "./outside.js";
 import { createStickers } from "./stickers.js";
 import { createTunes } from "./tunes.js";
 import { welcome } from "./welcome.js";
@@ -56,9 +56,9 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
   const appleGrants = createAppleGrants({ db, appleKey });
   const alerts = createAlerts({ dataDir: resolvedDataDir });
   const tellNews = createNews({ db, now, alerts });
-  const notifyTypes = new Set(["reaction", "attention", "haptic", "tap", "message", "voice", "touch", "stroke.begin", "live.joined", "care.alert", "note.created", "near.left", "near.arrived", "media.added", "call.joined", "palette.sent", "sos.started", "sos.silent", "sos.ended"]);
+  const notifyTypes = new Set(["reaction", "attention", "haptic", "tap", "message", "voice", "touch", "stroke.begin", "live.joined", "care.alert", "note.created", "near.left", "near.arrived", "media.added", "call.joined", "palette.sent"]);
   // Sent to whoever is connected, and never stored.
-  const passingTypes = new Set(["presence", "health", "receipt", "nearness", "sos.moved"]);
+  const passingTypes = new Set(["presence", "health", "receipt", "nearness"]);
   // These repeat quickly, so one notification covers a while.
   const notifyGapMs = { touch: 60_000, "stroke.begin": 5 * 60_000, "live.joined": 60_000, "call.joined": 60_000 };
   /** What the widgets show. A feeling is worth telling them at once, the rest can wait a few minutes. */
@@ -209,11 +209,6 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
     return best;
   }
 
-  function deviceIsActive(userId, device) {
-    const place = whereabouts.get(userId)?.get(device);
-    return Boolean(place?.active) && now() - place.at <= config.presenceTimeoutSec * 1000;
-  }
-
   /** Whether nothing has come from the device of someone in live voice or video for too long. */
   function isSilent({ userId, device, seenAt }) {
     return Boolean(device) && now() - Math.max(seenAt, whereabouts.get(userId)?.get(device)?.at || 0) > config.liveGraceMs;
@@ -279,8 +274,6 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
   }, 5_000);
   sweep.unref();
   const nearSweep = setInterval(() => nearness.sweep(), 30_000);
-  const safetySweep = setInterval(() => safety.sweep(), 5_000);
-  safetySweep.unref();
   nearSweep.unref();
 
   function watchHandoffStatus(userId) {
@@ -380,14 +373,13 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
       const name = actor?.display_name || "Someone";
       // Apple's rules allow no health values in a push. The device asks this server for them before it shows it.
       const { title, body } = type === "care.alert" ? { title: "Care", body: `A care alert about ${name}.` } : { title: "Soulbeat", body: notificationBody(type, payload, name) };
-      const loud = type.startsWith("sos.") && !payload.practice;
-      const urgent = type === "attention" || type === "sos.started" || type === "sos.silent" || (type === "care.alert" && payload.kind !== "steps");
+      const urgent = type === "attention" || (type === "care.alert" && payload.kind !== "steps");
       for (const member of roomMembers(roomId)) {
         if (member.id === actorId || !canSee(member.id, event)) continue;
         if (type === "live.joined" && (voiceMuted(member.id, actorId) || payload.video)) continue;
         // Someone with the app open already sees these as they happen.
         if (notifyGapMs[type] && currentPlace(member.id, roomId)) continue;
-        const notice = { title, body, page: notificationPage(type, payload), urgent, loud, room: roomId, revision, type };
+        const notice = { title, body, page: notificationPage(type, payload), urgent, room: roomId, revision, type };
         if (rings) void push.ring(member.id, { room: roomId, from: actorId, name, kind: rings }).then((without) => tells && push.notify(member.id, { ...notice, without }));
         else void push.notify(member.id, notice);
         if (tells && !currentPlace(member.id, roomId) && !push.reaches(member.id)) tellNews(member.id, type, payload, actorId);
@@ -421,7 +413,6 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
   function notificationPage(type, payload) {
     if (type === "voice" || type === "live.joined") return "talk";
     if (type === "media.added" || type === "call.joined") return "media";
-    if (type.startsWith("sos.")) return "safety";
     if (type === "care.alert") return "care";
     if (type === "note.created") return "notes";
     if (type === "stroke.begin" || (type === "touch" && payload.gesture !== "beat")) return "draw";
@@ -441,9 +432,6 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
     if (type === "note.created") return `${name} left a note for you.`;
     if (type === "near.left") return `${name} is leaving.`;
     if (type === "near.arrived") return `${name} is nearby.`;
-    if (type === "sos.started") return payload.practice ? `${name} is trying the safety button. Nothing is wrong.` : `${name} needs help. Open Soulbeat now.`;
-    if (type === "sos.silent") return `Nothing more is coming from ${name}. Everything until now is saved.`;
-    if (type === "sos.ended") return payload.practice ? `${name} finished the practice.` : payload.confirmed === false ? `The recording stopped by itself. ${name} did not confirm that all is well.` : `${name} ended the safety alert.`;
     if (type === "media.added" && payload.video) return `${name} sent a video.`;
     if (type === "media.added") return payload.picture ? `${name} sent a picture.` : `${name} wrote to you.`;
     if (type === "call.joined") return `${name} is on live video.`;
@@ -477,20 +465,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
   const nearness = createNearness({ ...shared, publishTo, allow, sharedRoom: (a, b) => sharedRoom(db, a, b) });
   const media = createMedia({ ...shared, dataDir: resolvedDataDir, allow });
   const calls = createCalls({ ...shared, isSilent });
-  const safety = createSafety({ ...shared, dataDir: resolvedDataDir, allow, publishTo, sharedRoom: (a, b, roomId) => sharedRoom(db, a, b, roomId), alerts,
-    // A call is the fastest way to be noticed. The notification comes as well, because a Focus can hold back a call.
-    ring(viewer, sos, room) {
-      const name = db.prepare("SELECT display_name FROM users WHERE id = ?").get(sos.user_id)?.display_name || "Someone";
-      void push.ring(viewer, {
-        room, from: sos.user_id, name, kind: "sos", sos: sos.id, practice: Boolean(sos.practice), loud: !sos.practice,
-        skip: (device) => deviceIsActive(viewer, device) && Boolean(currentPlace(viewer, room)),
-      });
-    },
-    notify(viewer, sos) {
-      const name = db.prepare("SELECT display_name FROM users WHERE id = ?").get(sos.user_id)?.display_name || "Someone";
-      void push.notify(viewer, { title: "Soulbeat", body: notificationBody("sos.started", {}, name), page: "safety", urgent: true, loud: true, type: "sos.started" });
-    },
-  });
+  const outside = createOutside({ db, allow, alerts });
   const palettes = createPalettes(shared);
   const bodyLog = createBody({
     db, now, blockedEitherWay, publishTo,
@@ -524,12 +499,6 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
       if (method === "GET" && path === "/") return welcome(req, res, process.env.PUBLIC_URL);
       if (method === "GET" && path === "/health") {
         send(res, 200, { ok: true, service: "soulbeat", time: now(), signIn: testAccounts && !isGuest(req) ? ["apple", "name"] : ["apple"] });
-        return;
-      }
-
-      // The address itself is the key, because the system's video player cannot send one.
-      if (path.startsWith("/v1/safety-stream/")) {
-        safety.stream(req, res, method, path);
         return;
       }
 
@@ -742,7 +711,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
         stickers.forget(user.id);
         tunes.forget(user.id);
         media.forget(user.id);
-        safety.forget(user.id);
+        forgetFiles(db, resolvedDataDir, "sos", "user_id", user.id);
         forgetFiles(db, resolvedDataDir, "voice_clips", "author_id", user.id);
         db.prepare("UPDATE palettes SET offer = NULL, offer_by = NULL, offer_at = NULL WHERE offer_by = ?").run(user.id);
         db.prepare("DELETE FROM users WHERE id = ?").run(user.id);
@@ -794,8 +763,6 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
           notes: db.prepare("SELECT id, title, body, created_at, archived_at FROM notes WHERE created_by = ?").all(user.id)
             .map((note) => ({ ...note, items: db.prepare("SELECT text, done_at FROM note_items WHERE note_id = ? ORDER BY position").all(note.id) })),
           media: db.prepare("SELECT id, room_id, type, text, marks, created_at FROM media WHERE author_id = ?").all(user.id),
-          safety: db.prepare("SELECT id, practice, started_at, ended_at FROM sos WHERE user_id = ?").all(user.id)
-            .map((row) => ({ ...row, places: db.prepare("SELECT place, at FROM sos_places WHERE sos_id = ? ORDER BY at").all(row.id).map((item) => ({ ...JSON.parse(item.place), at: item.at })) })),
           body: db.prepare("SELECT kind, day, value, added_by, added_at FROM body_log WHERE owner_id = ? ORDER BY day").all(user.id)
             .map((row) => ({ ...row, value: Number(row.value) })),
           drawings: db.prepare("SELECT title, canvas, kept_at FROM drawings WHERE kept_by = ?").all(user.id)
@@ -1208,7 +1175,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
       if (await stickers.handle({ req, res, method, path, user })) return;
       if (await tunes.handle({ req, res, method, path, user })) return;
       if (await media.handle({ req, res, method, path, url, user })) return;
-      if (await safety.handle({ req, res, method, path, url, user })) return;
+      if (await outside({ req, res, method, path, user })) return;
       if (await calls.handle({ req, res, method, path, url, user })) return;
       if (await palettes.handle({ req, res, method, path, user })) return;
       if (await bodyLog.handle({ req, res, method, path, url, user })) return;
@@ -1258,7 +1225,6 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
   server.on("close", () => {
     clearInterval(sweep);
     clearInterval(nearSweep);
-    clearInterval(safetySweep);
     for (const link of links.values()) clearTimeout(link.timer);
     links.clear();
     push.close();
