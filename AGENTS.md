@@ -29,6 +29,7 @@ The schema is in `db.js`. A new column in an existing table also needs an entry 
 - **Access** (`access.js`): accounts with only a name are not verified, so requests from outside need the server key. `TEST_ACCOUNTS=0` turns off both, for a public server where everyone signs in with Apple. Never turn off only one of them. `"openToApple": true` in `settings.json` lets in people without the key, but only with Sign in with Apple, and they learn neither the key nor the home address (`isGuest`).
 - **Push** (`apns.js`): what goes to Apple holds the name and the kind of news, never words, places, or health values. Quiet times are kept per device; safety alerts ignore them.
 - `retention.js` and the text of `/v1/privacy` state the same periods. Change them together.
+- **What is gone is gone** (`forget.js`): rows, events in the log, and files. An event that holds something private needs a way out when its source is deleted, as care alerts and the lines of a drawing have. `test/gone.test.js` checks this. A room goes with its last person. Files without a row are cleared after a day, but not when they are older than every account, because then the database is a new one.
 - `config.termsVersion` has to match the version in the app. Otherwise nobody is asked to agree.
 
 ## Tray app

@@ -100,7 +100,7 @@ async function lookAround(who, them, room, made) {
     ...["/reactions", "/attention", "/haptics", "/taps", "/touches", "/messages", "/canvas", "/drawings", "/notes", "/reminders", "/stickers", "/tunes", "/media", "/media/films", "/voice", "/invites", "/palette", "/receipts", "/live/join", "/live/chunk", "/live/state", "/call/join", "/call/chunk?kind=video", "/leave", "/members/remove"].map((path) => ["POST", at + path]),
     ["PATCH", at], ["PATCH", `/v1/notes/${made.note}`], ["DELETE", `/v1/notes/${made.note}`], ["POST", `/v1/notes/${made.note}/items`],
     ["PATCH", `/v1/reminders/${made.reminder}`], ["DELETE", `/v1/reminders/${made.reminder}`], ["POST", `/v1/reminders/${made.reminder}/complete`],
-    ["POST", `/v1/drawings/${made.drawing}/open`], ["DELETE", `/v1/drawings/${made.drawing}`], ["DELETE", `/v1/stickers/${made.sticker}`], ["DELETE", `/v1/tunes/${made.tune}`], ["DELETE", `/v1/media/${made.media}`],
+    ["POST", `/v1/drawings/${made.drawing}/open`], ["DELETE", `/v1/drawings/${made.drawing}`], ["DELETE", `/v1/stickers/${made.sticker}`], ["DELETE", `/v1/tunes/${made.tune}`], ["DELETE", `/v1/media/${made.media}`], ["DELETE", `/v1/voice/${made.voice}`],
     ["POST", `/v1/safety/${made.sos}/end`], ["POST", `/v1/safety/${made.sos}/felt`], ["POST", `/v1/safety/${made.sos}/place`], ["DELETE", `/v1/safety/${made.sos}`],
   ];
   for (const [method, path] of changes) {

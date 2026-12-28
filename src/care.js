@@ -25,6 +25,16 @@ export function careNews(name, { kind, reading, value }) {
   return { title: "Step goal reached", body: `${name} reached ${count(reading)} steps. The goal is ${count(value)}.` };
 }
 
+/** An alert is in the event log too, with its reading. It goes there when the alert itself is gone: after a permission was taken back, a room ended, or time passed. */
+export function forgetCareEvents(db) {
+  const since = db.prepare("SELECT min(created_at) AS at FROM care_alerts WHERE user_id = ? AND subject_id = ? AND kind = ?");
+  for (const event of db.prepare("SELECT revision, actor_id, payload, created_at FROM events WHERE type = 'care.alert'").all()) {
+    const { to, kind } = JSON.parse(event.payload);
+    if (event.created_at >= (since.get(to ?? null, event.actor_id, kind ?? null)?.at ?? Infinity)) continue;
+    db.prepare("DELETE FROM events WHERE revision = ?").run(event.revision);
+  }
+}
+
 export function createCare({ db, now, grantedMetrics, blockedEitherWay, sharedRoom, appendEvent }) {
   const allowed = (kind, subjectId, viewerId) => subjectId === viewerId
     || (!blockedEitherWay(subjectId, viewerId) && careKinds[kind].metrics.some((metric) => grantedMetrics(subjectId, viewerId).has(metric)));
@@ -120,6 +130,7 @@ export function createCare({ db, now, grantedMetrics, blockedEitherWay, sharedRo
         db.prepare("UPDATE care_rules SET enabled = 0 WHERE user_id = ? AND subject_id = ? AND kind = ?").run(viewerId, subjectId, kind);
       }
     }
+    forgetCareEvents(db);
   }
 
   return { check, handle, forget };

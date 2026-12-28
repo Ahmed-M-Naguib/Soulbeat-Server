@@ -10,7 +10,7 @@ import { createAppleGrants, verifyAppleIdentityToken } from "./appleAuth.js";
 import { createBody } from "./body.js";
 import { createCalls } from "./calls.js";
 import { createCare } from "./care.js";
-import { createDrawings } from "./drawings.js";
+import { createDrawings, forgetLines } from "./drawings.js";
 import { createFeatureState, endLiveFor, grantedMetrics, handleFeatures, partFrom } from "./features.js";
 import { createAlerts } from "./alerts.js";
 import { createNews } from "./news.js";
@@ -20,6 +20,7 @@ import { createNotes } from "./notes.js";
 import { createOnce } from "./once.js";
 import { createReceipts } from "./receipts.js";
 import { runRetention } from "./retention.js";
+import { forgetEmptyRooms, forgetEventsOfGone, forgetFiles } from "./forget.js";
 import { createPalettes } from "./palette.js";
 import { createSafety } from "./safety.js";
 import { createStickers } from "./stickers.js";
@@ -716,13 +717,23 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
       }
 
       if (method === "DELETE" && path === "/v1/me") {
-        drawings.forget(user.id);
+        // The only step that waits comes first. After it, nothing new can arrive in between.
+        await appleGrants.end(user.id);
+        const roomIds = db.prepare("SELECT room_id FROM memberships WHERE user_id = ?").all(user.id).map((row) => row.room_id);
+        for (const roomId of roomIds) partFrom({ db, state: featureState, calls }, roomId, user.id);
+        forgetLines(db, user.id);
         stickers.forget(user.id);
         tunes.forget(user.id);
         media.forget(user.id);
         safety.forget(user.id);
-        await appleGrants.end(user.id);
+        forgetFiles(db, resolvedDataDir, "voice_clips", "author_id", user.id);
+        db.prepare("UPDATE palettes SET offer = NULL, offer_by = NULL, offer_at = NULL WHERE offer_by = ?").run(user.id);
         db.prepare("DELETE FROM users WHERE id = ?").run(user.id);
+        forgetEventsOfGone(db);
+        forgetEmptyRooms(db, resolvedDataDir);
+        forgetStrangers(db);
+        // Whoever stays learns of it at once.
+        for (const roomId of roomIds) if (roomMembers(roomId).length) appendEvent(roomId, user.id, "member.left", { userId: user.id });
         send(res, 200, { ok: true });
         return;
       }

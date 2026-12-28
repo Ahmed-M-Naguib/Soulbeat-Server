@@ -1,5 +1,8 @@
 import { existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
+import { forgetCareEvents } from "./care.js";
+import { forgetOldLines } from "./drawings.js";
+import { forgetEmptyRooms, forgetEventsOfGone, forgetLostFiles } from "./forget.js";
 
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -13,7 +16,8 @@ export const retention = {
 export function runRetention(db, dataDir, now = Date.now()) {
   const removed = { voice: 0, health: 0, invites: 0, sessions: 0, handoffs: 0 };
 
-  const voices = db.prepare("SELECT id, path FROM voice_clips WHERE created_at < ?").all(now - retention.voiceMs);
+  // A recorded conversation stays until one of the two deletes it.
+  const voices = db.prepare("SELECT id, path FROM voice_clips WHERE created_at < ? AND kind IS NOT 'conversation'").all(now - retention.voiceMs);
   for (const clip of voices) {
     if (clip.path && existsSync(clip.path)) {
       try { unlinkSync(clip.path); } catch { /* file already gone */ }
@@ -32,7 +36,9 @@ export function runRetention(db, dataDir, now = Date.now()) {
 
   const health = db.prepare("DELETE FROM health_summaries WHERE updated_at < ?").run(now - retention.healthMs);
   removed.health = Number(health.changes || 0);
+  db.prepare("DELETE FROM live_heart WHERE sampled_at < ?").run(now - retention.healthMs);
   db.prepare("DELETE FROM care_alerts WHERE created_at < ?").run(now - retention.healthMs);
+  forgetCareEvents(db);
 
   // Positions, and who left or came back when.
   db.prepare("DELETE FROM places WHERE at < ?").run(now - retention.placeMs);
@@ -47,5 +53,9 @@ export function runRetention(db, dataDir, now = Date.now()) {
   const handoffs = db.prepare("DELETE FROM watch_handoffs WHERE expires_at < ?").run(now);
   removed.handoffs = Number(handoffs.changes || 0);
 
+  forgetEventsOfGone(db);
+  forgetOldLines(db);
+  forgetEmptyRooms(db, dataDir);
+  forgetLostFiles(db, dataDir, now);
   return removed;
 }

@@ -1,3 +1,5 @@
+import { forgetCareEvents } from "./care.js";
+
 /**
  * Rooms are kept apart: what two people share belongs to their room, and ends with it.
  *
@@ -22,6 +24,7 @@ export function forgetStrangers(db) {
   db.prepare("DELETE FROM places WHERE NOT EXISTS (SELECT 1 FROM place_shares WHERE owner_id = places.user_id)").run();
   // An invitation counts only while the one who wrote it is there.
   db.prepare("DELETE FROM invites WHERE NOT EXISTS (SELECT 1 FROM memberships WHERE room_id = invites.room_id AND user_id = invites.created_by)").run();
+  forgetCareEvents(db);
 }
 
 /** A room that both are in, or null. With `roomId`, only that one counts. */

@@ -1,0 +1,60 @@
+import { readdirSync, rmSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { forgetLines } from "./drawings.js";
+
+const DAY = 24 * 60 * 60 * 1000;
+/** Where the files of each kind are, and their names. */
+const FILES = {
+  voice_clips: ["voice", (id) => [`${id}.m4a`]], media: ["media", (id) => [id, `${id}.voice`, `${id}.poster`]],
+  stickers: ["stickers", (id) => [id]], tunes: ["tunes", (id) => [id]], sounds: ["sounds", (id) => [id]], sos: ["sos", (id) => [id]],
+};
+
+/** Deletes the files of all rows of `table` where `column` is `value`. The rows themselves go with the account or the room. */
+export function forgetFiles(db, dataDir, table, column, value) {
+  const [folder, names] = FILES[table];
+  for (const { id } of db.prepare(`SELECT id FROM ${table} WHERE ${column} = ?`).all(value)) {
+    for (const name of names(id)) rmSync(join(dataDir, folder, name), { recursive: true, force: true });
+  }
+}
+
+/**
+ * Deletes rooms that nobody is in. Only someone inside can invite, so nobody could ever come back to one.
+ * Safety recordings belong to a person, not to the room, and stay.
+ */
+export function forgetEmptyRooms(db, dataDir) {
+  for (const { id } of db.prepare("SELECT id FROM rooms WHERE NOT EXISTS (SELECT 1 FROM memberships WHERE room_id = rooms.id)").all()) {
+    for (const table of ["voice_clips", "media", "stickers", "tunes"]) forgetFiles(db, dataDir, table, "room_id", id);
+    db.prepare("DELETE FROM rooms WHERE id = ?").run(id);
+  }
+}
+
+/** Deletes what is in the event log from people who have no account any more, and what was meant only for them. */
+export function forgetEventsOfGone(db) {
+  for (const { id } of db.prepare("SELECT DISTINCT actor_id AS id FROM events WHERE actor_id NOT IN (SELECT id FROM users)").all()) {
+    forgetLines(db, id);
+    db.prepare("DELETE FROM events WHERE actor_id = ?").run(id);
+  }
+  const people = new Set(db.prepare("SELECT id FROM users").all().map((row) => row.id));
+  for (const { revision, payload } of db.prepare("SELECT revision, payload FROM events WHERE type LIKE 'care.%' OR type LIKE 'near.%' OR type LIKE 'sos.%'").all()) {
+    const { to } = JSON.parse(payload);
+    if (to && !people.has(to)) db.prepare("DELETE FROM events WHERE revision = ?").run(revision);
+  }
+}
+
+/** Deletes files whose row is gone, for example from an upload that never finished. */
+export function forgetLostFiles(db, dataDir, now) {
+  // Files older than every account are left alone: then the real database is missing, and this is a new one in its place.
+  const oldest = db.prepare("SELECT min(created_at) AS at FROM users").get().at;
+  if (oldest == null) return;
+  for (const [table, [folder]] of Object.entries(FILES)) {
+    let names;
+    try { names = readdirSync(join(dataDir, folder)); } catch { continue; }
+    const known = new Set(db.prepare(`SELECT id FROM ${table}`).all().map((row) => row.id));
+    for (const name of names) {
+      const id = name.match(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?=\.|$)/)?.[0];
+      if (!id || known.has(id)) continue;
+      const at = statSync(join(dataDir, folder, name)).mtimeMs;
+      if (at > oldest && now - at > DAY) rmSync(join(dataDir, folder, name), { recursive: true, force: true });
+    }
+  }
+}

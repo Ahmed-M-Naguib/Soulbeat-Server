@@ -4,6 +4,53 @@ import { id } from "./ids.js";
 
 const MAX_DRAWINGS = 300;
 const EMPTY = { strokes: [], stamps: [] };
+/** Events that make up the canvas. */
+const LINES = "(type LIKE 'stroke.%' OR type IN ('stamp', 'stamp.update', 'stamp.erase', 'undo', 'redo', 'clear'))";
+
+const baseOf = (db, roomId) => db.prepare("SELECT * FROM canvas_bases WHERE room_id = ?").get(roomId);
+
+/** What is on the canvas now. `isSeen` says whose lines count. */
+function canvasOf(db, roomId, isSeen = () => true) {
+  const start = baseOf(db, roomId);
+  const events = db.prepare(`SELECT * FROM events WHERE room_id = ? AND revision > ? AND ${LINES} ORDER BY revision ASC`).all(roomId, start?.revision ?? 0)
+    .filter((row) => isSeen(row.actor_id))
+    .map((row) => ({ actorId: row.actor_id, type: row.type, payload: JSON.parse(row.payload) }));
+  return reduceCanvas(events, onlyOf(start ? JSON.parse(start.canvas) : EMPTY, isSeen));
+}
+
+const onlyOf = (canvas, isSeen) => ({ strokes: canvas.strokes.filter((item) => isSeen(item.authorId)), stamps: canvas.stamps.filter((item) => isSeen(item.authorId)) });
+
+function saveBase(db, roomId, revision, canvas, drawingId) {
+  db.prepare(`
+    INSERT INTO canvas_bases (room_id, revision, canvas, drawing_id) VALUES (?, ?, ?, ?)
+    ON CONFLICT (room_id) DO UPDATE SET revision = excluded.revision, canvas = excluded.canvas, drawing_id = excluded.drawing_id
+  `).run(roomId, revision, db.seal(JSON.stringify(canvas)), drawingId);
+  forgetOldLines(db, roomId);
+}
+
+/** Lines from before the base are never drawn again. Without this, a deleted drawing would live on in the event log. */
+export function forgetOldLines(db, roomId = null) {
+  db.prepare(`DELETE FROM events WHERE (? IS NULL OR room_id = ?) AND ${LINES} AND revision <= (SELECT revision FROM canvas_bases WHERE room_id = events.room_id)`).run(roomId, roomId);
+}
+
+/** Takes a person's lines out of every canvas and drawing when their account is deleted. */
+export function forgetLines(db, userId) {
+  const others = (authorId) => authorId !== userId;
+  // The canvas becomes a finished drawing first. Otherwise, what the person erased would come back.
+  for (const { room_id: roomId, last } of db.prepare(`SELECT room_id, max(revision) AS last FROM events WHERE ${LINES} GROUP BY room_id HAVING sum(actor_id = ?) > 0`).all(userId)) {
+    saveBase(db, roomId, Math.max(last, baseOf(db, roomId)?.revision ?? 0), canvasOf(db, roomId), baseOf(db, roomId)?.drawing_id ?? null);
+  }
+  for (const row of db.prepare("SELECT id, canvas FROM drawings").all().filter((row) => row.canvas.includes(userId))) {
+    const canvas = onlyOf(JSON.parse(row.canvas), others);
+    if (isEmpty(canvas)) db.prepare("DELETE FROM drawings WHERE id = ?").run(row.id);
+    else db.prepare("UPDATE drawings SET canvas = ? WHERE id = ?").run(db.seal(JSON.stringify(canvas)), row.id);
+  }
+  for (const row of db.prepare("SELECT room_id, canvas FROM canvas_bases").all().filter((row) => row.canvas.includes(userId))) {
+    db.prepare("UPDATE canvas_bases SET canvas = ? WHERE room_id = ?").run(db.seal(JSON.stringify(onlyOf(JSON.parse(row.canvas), others))), row.room_id);
+  }
+}
+
+const isEmpty = (canvas) => !canvas.strokes.length && !canvas.stamps.length;
 
 /**
  * The current canvas and the drawings kept from earlier.
@@ -12,27 +59,11 @@ const EMPTY = { strokes: [], stamps: [] };
  * Keeping a drawing starts an empty base, and opening one makes it the base.
  */
 export function createDrawings({ db, now, requireMember, canSendToRoom, blockedEitherWay, appendEvent }) {
-  const isEmpty = (canvas) => !canvas.strokes.length && !canvas.stamps.length;
   const find = (drawingId) => db.prepare("SELECT * FROM drawings WHERE id = ?").get(drawingId);
-  const base = (roomId) => db.prepare("SELECT * FROM canvas_bases WHERE room_id = ?").get(roomId);
+  const base = (roomId) => baseOf(db, roomId);
 
-  const visible = (canvas, viewerId) => {
-    const seen = (item) => !viewerId || item.authorId === viewerId || !blockedEitherWay(viewerId, item.authorId);
-    return { strokes: canvas.strokes.filter(seen), stamps: canvas.stamps.filter(seen) };
-  };
-
-  function current(roomId, viewerId) {
-    const start = base(roomId);
-    const events = db.prepare(`
-      SELECT * FROM events
-      WHERE room_id = ? AND revision > ?
-        AND (type LIKE 'stroke.%' OR type IN ('stamp', 'stamp.update', 'stamp.erase', 'undo', 'redo', 'clear'))
-      ORDER BY revision ASC
-    `).all(roomId, start?.revision ?? 0)
-      .filter((row) => !viewerId || row.actor_id === viewerId || !blockedEitherWay(viewerId, row.actor_id))
-      .map((row) => ({ actorId: row.actor_id, type: row.type, payload: JSON.parse(row.payload) }));
-    return reduceCanvas(events, visible(start ? JSON.parse(start.canvas) : EMPTY, viewerId));
-  }
+  const seenBy = (viewerId) => (authorId) => !viewerId || authorId === viewerId || !blockedEitherWay(viewerId, authorId);
+  const current = (roomId, viewerId) => canvasOf(db, roomId, seenBy(viewerId));
 
   /** Keeps the canvas. One that was opened from the archive goes back to its own place. */
   function keep(roomId, userId, title) {
@@ -51,10 +82,7 @@ export function createDrawings({ db, now, requireMember, canSendToRoom, blockedE
 
   function start(roomId, userId, canvas, drawingId) {
     const event = appendEvent(roomId, userId, "canvas.changed", {});
-    db.prepare(`
-      INSERT INTO canvas_bases (room_id, revision, canvas, drawing_id) VALUES (?, ?, ?, ?)
-      ON CONFLICT (room_id) DO UPDATE SET revision = excluded.revision, canvas = excluded.canvas, drawing_id = excluded.drawing_id
-    `).run(roomId, event.revision, db.seal(JSON.stringify(canvas)), drawingId);
+    saveBase(db, roomId, event.revision, canvas, drawingId);
   }
 
   const shown = (row) => ({ id: row.id, title: row.title, keptAt: row.kept_at, keptBy: row.kept_by });
@@ -100,7 +128,7 @@ export function createDrawings({ db, now, requireMember, canSendToRoom, blockedE
     }
     if (!requireMember(res, drawing.room_id, user.id)) return true;
     if (method === "GET" && !match[2]) {
-      send(res, 200, { canvas: visible(JSON.parse(drawing.canvas), user.id) });
+      send(res, 200, { canvas: onlyOf(JSON.parse(drawing.canvas), seenBy(user.id)) });
       return true;
     }
     if (!canSendToRoom(drawing.room_id, user.id)) return refuse(res);
@@ -126,22 +154,7 @@ export function createDrawings({ db, now, requireMember, canSendToRoom, blockedE
     return true;
   }
 
-  /** Takes a person's strokes out of every stored drawing when their account is deleted. */
-  function forget(userId) {
-    const without = (text) => {
-      const canvas = JSON.parse(text);
-      const others = (item) => item.authorId !== userId;
-      return JSON.stringify({ strokes: canvas.strokes.filter(others), stamps: canvas.stamps.filter(others) });
-    };
-    for (const row of db.prepare("SELECT id, canvas FROM drawings").all().filter((row) => row.canvas.includes(userId))) {
-      db.prepare("UPDATE drawings SET canvas = ? WHERE id = ?").run(db.seal(without(row.canvas)), row.id);
-    }
-    for (const row of db.prepare("SELECT room_id, canvas FROM canvas_bases").all().filter((row) => row.canvas.includes(userId))) {
-      db.prepare("UPDATE canvas_bases SET canvas = ? WHERE room_id = ?").run(db.seal(without(row.canvas)), row.room_id);
-    }
-  }
-
-  return { handle, current, forget };
+  return { handle, current };
 }
 
 function refuse(res) {

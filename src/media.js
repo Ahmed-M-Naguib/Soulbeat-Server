@@ -1,4 +1,4 @@
-import { existsSync, readdirSync, statSync, unlinkSync } from "node:fs";
+import { existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -30,14 +30,6 @@ export function createMedia({ db, now, dataDir, allow, requireMember, canSendToR
 
   function removeFiles(mediaId) {
     for (const part of [null, "voice", "poster"]) { try { unlinkSync(path(mediaId, part)); } catch { /* not there */ } }
-  }
-
-  // Films that never finished, for example because the phone lost its connection.
-  if (existsSync(join(dataDir, "media"))) {
-    for (const name of readdirSync(join(dataDir, "media"))) {
-      const mediaId = name.split(".")[0];
-      if (!find(mediaId) && now() - statSync(join(dataDir, "media", name)).mtimeMs > 24 * 60 * 60_000) removeFiles(mediaId);
-    }
   }
 
   /**
@@ -265,6 +257,11 @@ export function createMedia({ db, now, dataDir, allow, requireMember, canSendToR
   /** Before an account goes, its pictures go too. */
   function forget(userId) {
     for (const item of db.prepare("SELECT id FROM media WHERE author_id = ?").all(userId)) removeFiles(item.id);
+    for (const [key, upload] of uploads) {
+      if (upload.item.author_id !== userId) continue;
+      uploads.delete(key);
+      removeFiles(key);
+    }
   }
 
   return { handle, forget };
