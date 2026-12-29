@@ -1,3 +1,4 @@
+import { recordingName, refuseName } from "./recording.js";
 import { existsSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { Readable } from "node:stream";
@@ -14,7 +15,7 @@ const MOST_POINTS = 30_000;
 const PARCEL = "application/x-soulbeat-parcel";
 
 /** The pictures, films, and words people send each other on the Media page. Live video shows the same words. */
-export function createMedia({ db, now, dataDir, allow, requireMember, canSendToRoom, blockedEitherWay, appendEvent }) {
+export function createMedia({ db, now, dataDir, allow, requireMember, canSendToRoom, blockedEitherWay, appendEvent, isDiscarded, discard }) {
   const { vault, seal } = db;
   const find = (mediaId) => db.prepare("SELECT * FROM media WHERE id = ?").get(mediaId);
   const path = (mediaId, part) => join(dataDir, "media", part ? `${mediaId}.${part}` : mediaId);
@@ -98,10 +99,25 @@ export function createMedia({ db, now, dataDir, allow, requireMember, canSendToR
         removeFiles(key);
       }
       const item = { ...blank(roomId, user.id), type: "video/mp4", text: String(about.text || "").trim().slice(0, 1_000), width: side(about.width), height: side(about.height), duration_ms: Math.max(0, Math.round(Number(about.durationMs) || 0)) };
+      // Named by the one who recorded it. All films are recordings.
+      const name = recordingName(about.id);
+      if (!name) return refuseName(res, about.id);
+      const known = find(name), other = known ?? uploads.get(name)?.item;
+      // A name that is taken could overwrite a file.
+      if (other && (other.author_id !== user.id || other.room_id !== roomId)) return refuseName(res, name);
+      if (known) {
+        // The app then deletes its own copy, so this is said only when all of it is here.
+        sendError(res, 409, "taken", "This video is already here.");
+        return true;
+      }
+      if (isDiscarded(roomId, name)) return gone(res);
+      removeFiles(name);
+      item.id = name;
       uploads.set(item.id, { item, next: 0, bytes: 0, at: now() });
       send(res, 201, { id: item.id });
       return true;
     }
+    if (isDiscarded(roomId, uploadId)) return gone(res);
     const upload = uploads.get(uploadId);
     if (!upload || upload.item.author_id !== user.id || upload.item.room_id !== roomId) {
       sendError(res, 404, "not_found", "Start sending the video again.");
@@ -111,6 +127,12 @@ export function createMedia({ db, now, dataDir, allow, requireMember, canSendToR
     if (method === "PUT") {
       const part = url.searchParams.get("part");
       const data = await readBody(req, config.videoPartMaxBytes);
+      // While this part was on its way, someone discarded the film, or it was begun again.
+      if (isDiscarded(roomId, uploadId)) return gone(res);
+      if (uploads.get(uploadId) !== upload) {
+        sendError(res, 404, "not_found", "Start sending the video again.");
+        return true;
+      }
       if (part === "poster") {
         if (!imageType(data)) {
           sendError(res, 400, "invalid_media", "The preview is not a picture.");
@@ -147,6 +169,19 @@ export function createMedia({ db, now, dataDir, allow, requireMember, canSendToR
       return true;
     }
     return false;
+  }
+
+  /** Someone discarded a film before all of it was here. */
+  function dropUpload(roomId, uploadId) {
+    if (uploads.get(uploadId)?.item.room_id !== roomId) return false;
+    uploads.delete(uploadId);
+    removeFiles(uploadId);
+    return true;
+  }
+
+  function gone(res) {
+    sendError(res, 410, "discarded", "This recording was discarded.");
+    return true;
   }
 
   async function handle({ req, res, method, path: route, url, user }) {
@@ -245,6 +280,7 @@ export function createMedia({ db, now, dataDir, allow, requireMember, canSendToR
         sendError(res, 403, "forbidden", "Only the person who sent this can delete it.");
         return true;
       }
+      if (isVideo(item)) discard(item.room_id, item.id);
       db.prepare("DELETE FROM media WHERE id = ?").run(item.id);
       removeFiles(item.id);
       appendEvent(item.room_id, user.id, "media.changed", { mediaId: item.id });
@@ -264,5 +300,5 @@ export function createMedia({ db, now, dataDir, allow, requireMember, canSendToR
     }
   }
 
-  return { handle, forget };
+  return { handle, dropUpload, forget };
 }

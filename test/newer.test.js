@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { cpSync, mkdtempSync, readFileSync, readdirSync, writeFileSync, mkdirSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -118,7 +119,7 @@ test("a picture travels with its drawing and voice", async () => {
 
 test("a film arrives in parts, also when one is sent twice", async () => {
   const { a, b, room } = await pair();
-  const { id } = (await call(`/v1/rooms/${room}/media/films`, { method: "POST", token: a.token, body: { width: 540, height: 960, durationMs: 4000 } })).payload;
+  const { id } = (await call(`/v1/rooms/${room}/media/films`, { method: "POST", token: a.token, body: { id: randomUUID(), width: 540, height: 960, durationMs: 4000 } })).payload;
   const put = (part, raw, who = a) => call(`/v1/rooms/${room}/media/films/${id}?part=${part}`, { method: "PUT", token: who.token, raw });
   assert.equal((await put(0, Buffer.from("film-"))).payload.next, 1);
   assert.equal((await put(0, Buffer.from("film-"))).payload.next, 1);
@@ -230,7 +231,7 @@ test("a place in the circle can carry a voice, but only one's own", async () => 
 
 test("a recorded conversation is a longer voice message", async () => {
   const { a, b, room } = await pair();
-  await call(`/v1/rooms/${room}/voice`, { method: "POST", token: a.token, raw: Buffer.alloc(3_000_000, 1), type: "audio/mp4", headers: { "x-kind": "conversation", "x-duration-ms": "600000" } });
+  await call(`/v1/rooms/${room}/voice`, { method: "POST", token: a.token, raw: Buffer.alloc(3_000_000, 1), type: "audio/mp4", headers: { "x-kind": "conversation", "x-recording": randomUUID(), "x-duration-ms": "600000" } });
   const [clip] = (await call(`/v1/rooms/${room}/voice`, { token: b.token })).payload.clips;
   assert.deepEqual([clip.kind, clip.durationMs], ["conversation", 600_000]);
   assert.equal((await call(`/v1/voice/${clip.id}`, { token: b.token })).data.length, 3_000_000);

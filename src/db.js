@@ -168,6 +168,24 @@ export function openDatabase(dataDir = config.dataDir) {
       created_at INTEGER NOT NULL
     );
 
+    -- Whether a person allows live voice and video to be recorded in a room, and which text they answered. No row: never asked.
+    CREATE TABLE IF NOT EXISTS recording_consents (
+      room_id TEXT NOT NULL,
+      user_id TEXT NOT NULL,
+      allowed INTEGER NOT NULL,
+      version TEXT NOT NULL,
+      updated_at INTEGER NOT NULL,
+      PRIMARY KEY (room_id, user_id),
+      FOREIGN KEY (room_id, user_id) REFERENCES memberships(room_id, user_id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS discarded_recordings (
+      id TEXT NOT NULL,
+      room_id TEXT NOT NULL REFERENCES rooms(id) ON DELETE CASCADE,
+      discarded_at INTEGER NOT NULL,
+      PRIMARY KEY (id, room_id)
+    );
+
     CREATE TABLE IF NOT EXISTS health_consents (
       owner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       partner_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,

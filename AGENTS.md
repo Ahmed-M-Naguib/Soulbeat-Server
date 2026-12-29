@@ -12,7 +12,7 @@ This repository may be shared with everyone. Never put anything into it that bel
 
 ## One event log
 
-`appendEvent` in `app.js` writes to the table `events` with a growing `revision` and tells the connected devices. They follow over SSE (`/stream`) or long poll (`/poll`). `presence`, `health`, `receipt`, and `nearness` are passed on but not stored. An event with `to` in its payload is only for that person.
+`appendEvent` in `app.js` writes to the table `events` with a growing `revision` and tells the connected devices. They follow over SSE (`/stream`) or long poll (`/poll`). `presence`, `health`, `receipt`, `nearness`, and `recording` are passed on but not stored. An event with `to` in its payload is only for that person.
 
 Connections, rate limits, live voice, and live video are in memory, so they assume one process.
 

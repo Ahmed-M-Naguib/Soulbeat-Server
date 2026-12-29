@@ -86,7 +86,7 @@ async function fill(a, b, room, word) {
 async function lookAround(who, them, room, made) {
   const at = `/v1/rooms/${room}`;
   const looks = [
-    ...["", "/events?after=0", "/poll?after=0", "/stream?after=0", "/invites", "/canvas", "/drawings", "/notes", "/reminders", "/stickers", "/tunes", "/media", "/voice", "/receipts", "/live", "/live/chunks?after=0", "/call", "/call/chunks?after=0"].map((path) => at + path),
+    ...["", "/events?after=0", "/poll?after=0", "/stream?after=0", "/invites", "/canvas", "/drawings", "/notes", "/reminders", "/stickers", "/tunes", "/media", "/voice", "/receipts", "/recording", "/live", "/live/chunks?after=0", "/call", "/call/chunks?after=0"].map((path) => at + path),
     `/v1/drawings/${made.drawing}`, `/v1/stickers/${made.sticker}`, `/v1/tunes/${made.tune}`, `/v1/media/${made.media}`, `/v1/media/${made.media}/marks`, `/v1/voice/${made.voice}`, `/v1/sounds/${made.sound}`,
   ];
   for (const path of looks) {
@@ -95,6 +95,7 @@ async function lookAround(who, them, room, made) {
   }
   const changes = [
     ...["/reactions", "/attention", "/haptics", "/taps", "/touches", "/messages", "/canvas", "/drawings", "/notes", "/reminders", "/stickers", "/tunes", "/media", "/media/films", "/voice", "/invites", "/palette", "/receipts", "/live/join", "/live/leave", "/live/chunk", "/live/state", "/call/join", "/call/leave", "/call/state", "/call/chunk?kind=video", "/call/chunk?kind=draw", "/media/films/x", "/leave", "/members/remove"].map((path) => ["POST", at + path]),
+    ["POST", `${at}/recording`], ["PUT", `${at}/recording`], ["DELETE", `${at}/recording/${made.media}`],
     ["PATCH", at], ["PATCH", `/v1/notes/${made.note}`], ["DELETE", `/v1/notes/${made.note}`], ["POST", `/v1/notes/${made.note}/items`],
     ["PATCH", `/v1/reminders/${made.reminder}`], ["DELETE", `/v1/reminders/${made.reminder}`], ["POST", `/v1/reminders/${made.reminder}/complete`], ["POST", `/v1/reminders/${made.reminder}/snooze`], ["PATCH", `/v1/notes/${made.note}/items/${made.item}`], ["DELETE", `/v1/notes/${made.note}/items/${made.item}`], ["POST", `/v1/invites/${made.code}/revoke`],
     ["POST", `/v1/drawings/${made.drawing}/open`], ["DELETE", `/v1/drawings/${made.drawing}`], ["DELETE", `/v1/stickers/${made.sticker}`], ["DELETE", `/v1/tunes/${made.tune}`], ["DELETE", `/v1/media/${made.media}`], ["DELETE", `/v1/voice/${made.voice}`],

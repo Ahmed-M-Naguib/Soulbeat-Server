@@ -16,6 +16,7 @@ import { createAlerts } from "./alerts.js";
 import { createNews } from "./news.js";
 import { createMedia } from "./media.js";
 import { createNearness } from "./nearness.js";
+import { createRecording } from "./recording.js";
 import { createNotes } from "./notes.js";
 import { createOnce } from "./once.js";
 import { createReceipts } from "./receipts.js";
@@ -58,7 +59,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
   const tellNews = createNews({ db, now, alerts });
   const notifyTypes = new Set(["reaction", "attention", "haptic", "tap", "message", "voice", "touch", "stroke.begin", "live.joined", "care.alert", "note.created", "near.left", "near.arrived", "media.added", "call.joined", "palette.sent"]);
   // Sent to whoever is connected, and never stored.
-  const passingTypes = new Set(["presence", "health", "receipt", "nearness"]);
+  const passingTypes = new Set(["presence", "health", "receipt", "nearness", "recording"]);
   // These repeat quickly, so one notification covers a while.
   const notifyGapMs = { touch: 60_000, "stroke.begin": 5 * 60_000, "live.joined": 60_000, "call.joined": 60_000 };
   /** What the widgets show. A feeling is worth telling them at once, the rest can wait a few minutes. */
@@ -235,6 +236,24 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
 
   // Open streams and polls per device. When the last one ends and none follows, the app was closed.
   const links = new Map();
+
+  // A device that polls is not there for a moment between two requests. It gets the words about a recording that fell into it.
+  const words = [], wordsHeard = new Map();
+  let wordCount = 0;
+  function noteWord(event) {
+    words.push({ number: ++wordCount, at: now(), event });
+    while (words.length > 500 || words[0].at < now() - 5_000) words.shift();
+  }
+  /** From here on, this device knows all words of this room. */
+  function noteHeard(roomId, userId, device) {
+    // Older than the longest poll and the words that are kept, so nobody needs it any more.
+    if (wordsHeard.size > 1_000) for (const [key, { at }] of wordsHeard) if (at < now() - config.pollTimeoutMs - 10_000) wordsHeard.delete(key);
+    if (device) wordsHeard.set(`${roomId}:${userId}:${device}`, { number: wordCount, at: now() });
+  }
+  function missedWords(roomId, userId, device) {
+    const heard = wordsHeard.get(`${roomId}:${userId}:${device}`)?.number ?? wordCount;
+    return words.filter((word) => word.number > heard && word.at >= now() - 5_000 && word.event.roomId === roomId && canSee(userId, word.event)).map((word) => word.event);
+  }
 
   function noteLink(res, userId, device) {
     if (!device) return;
@@ -463,7 +482,13 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
   const stickers = createStickers({ ...shared, dataDir: resolvedDataDir, allow, sharedRoom: (a, b, roomId) => sharedRoom(db, a, b, roomId) });
   const receipts = createReceipts({ ...shared, publishTo });
   const nearness = createNearness({ ...shared, publishTo, allow, sharedRoom: (a, b) => sharedRoom(db, a, b) });
-  const media = createMedia({ ...shared, dataDir: resolvedDataDir, allow });
+  const recording = createRecording({ ...shared, dataDir: resolvedDataDir, allow, dropUpload: (roomId, uploadId) => media.dropUpload(roomId, uploadId), publish(roomId, actorId, type, payload) {
+    const room = db.prepare("SELECT revision FROM rooms WHERE id = ?").get(roomId);
+    const event = { revision: room.revision, roomId, actorId, type, payload, createdAt: now() };
+    noteWord(event);
+    hub.publish(roomId, event);
+  } });
+  const media = createMedia({ ...shared, dataDir: resolvedDataDir, allow, isDiscarded: recording.isDiscarded, discard: recording.discard });
   const calls = createCalls({ ...shared, isSilent });
   const outside = createOutside({ db, allow, alerts });
   const palettes = createPalettes(shared);
@@ -755,6 +780,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
           distanceSharedWith: db.prepare("SELECT partner_id FROM place_shares WHERE owner_id = ?").all(user.id).map((row) => row.partner_id),
           position: [db.prepare("SELECT latitude, longitude, accuracy, at FROM places WHERE user_id = ?").get(user.id)].filter(Boolean)
             .map((row) => ({ ...row, latitude: Number(row.latitude), longitude: Number(row.longitude) }))[0] ?? null,
+          recordingConsents: db.prepare("SELECT room_id, allowed, version, updated_at FROM recording_consents WHERE user_id = ?").all(user.id),
           consents: db.prepare("SELECT partner_id, metric, granted, updated_at FROM health_consents WHERE owner_id = ?").all(user.id),
           summariesShared: db.prepare("SELECT partner_id, day, payload, updated_at FROM health_summaries WHERE owner_id = ?").all(user.id)
             .map((row) => ({ partnerId: row.partner_id, day: row.day, summary: JSON.parse(row.payload), updatedAt: row.updated_at })),
@@ -895,6 +921,13 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
             send(res, 200, { events: existing });
             return;
           }
+          const device = url.searchParams.get("device");
+          const missed = device ? missedWords(roomId, user.id, device) : [];
+          noteHeard(roomId, user.id, device);
+          if (missed.length > 0) {
+            send(res, 200, { events: missed });
+            return;
+          }
           await new Promise((resolve) => {
             let settled = false;
             const finish = (events) => {
@@ -902,6 +935,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
               settled = true;
               clearTimeout(timer);
               unsubscribe();
+              noteHeard(roomId, user.id, device);
               send(res, 200, { events });
               resolve();
             };
@@ -1176,6 +1210,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
       if (await tunes.handle({ req, res, method, path, user })) return;
       if (await media.handle({ req, res, method, path, url, user })) return;
       if (await outside({ req, res, method, path, user })) return;
+      if (await recording.handle({ req, res, method, path, user })) return;
       if (await calls.handle({ req, res, method, path, url, user })) return;
       if (await palettes.handle({ req, res, method, path, user })) return;
       if (await bodyLog.handle({ req, res, method, path, url, user })) return;
@@ -1183,6 +1218,7 @@ export function createApp({ dataDir, reach = {}, testAccounts = config.testAccou
       if (await nearness.handle({ req, res, method, path, user })) return;
 
       const handled = await handleFeatures({
+        recording,
         care,
         notes,
         drawings,

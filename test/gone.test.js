@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,7 +36,7 @@ async function pair() {
   assert.equal((await call(b, "/v1/invites/accept", { code: invite.code })).status, 200);
   return { a, b, room };
 }
-const speak = async (who, room, kind) => (await call(who, `/v1/rooms/${room}/voice`, undefined, { method: "POST", raw: M4A, type: "audio/mp4", headers: { "x-duration-ms": "900", ...(kind ? { "x-kind": kind } : {}) } })).voice.id;
+const speak = async (who, room, kind) => (await call(who, `/v1/rooms/${room}/voice`, undefined, { method: "POST", raw: M4A, type: "audio/mp4", headers: { "x-duration-ms": "900", ...(kind ? { "x-kind": kind, "x-recording": randomUUID() } : {}) } })).voice.id;
 const filesWith = (id) => readdirSync(dataDir, { recursive: true }).map(String).filter((name) => name.includes(id));
 const eventsIn = (room) => db.prepare("SELECT * FROM events WHERE room_id = ?").all(room).map((row) => ({ ...row, payload: JSON.parse(row.payload) }));
 const careEvents = (room) => eventsIn(room).filter((event) => event.type === "care.alert").map((event) => event.payload.kind);
@@ -109,7 +110,7 @@ test("deleting an account takes everything the person sent, and leaves what the 
   await alarm(us);
   const mine = [await speak(b, room), await speak(b, room, "conversation")], theirs = await speak(a, room);
   mine.push((await call(b, `${at}/media?text=x`, undefined, { method: "POST", raw: PNG, type: "image/png" })).item.id);
-  const film = (await call(b, `${at}/media/films`, { width: 1, height: 1, durationMs: 1 })).id;
+  const film = (await call(b, `${at}/media/films`, { id: randomUUID(), width: 1, height: 1, durationMs: 1 })).id;
   await call(b, `${at}/media/films/${film}?part=0`, undefined, { method: "PUT", raw: Buffer.from("half a film") });
   mine.push(film);
   for (const who of [a, b]) {

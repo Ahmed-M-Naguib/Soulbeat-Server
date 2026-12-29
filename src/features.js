@@ -1,3 +1,4 @@
+import { recordingName, refuseName } from "./recording.js";
 import { forgetStrangers, sharedRoom } from "./apart.js";
 import { forgetEmptyRooms, forgetFiles } from "./forget.js";
 import { quietText } from "./quiet.js";
@@ -30,7 +31,7 @@ function liveRoom(state, roomId) {
 }
 
 export async function handleFeatures(ctx) {
-  const { req, res, method, path, url, user, db, state, appendEvent, requireMember, roomMembers, blockedEitherWay, canSendToRoom, allow, now, dataDir, isSilent, voiceMuted, push, care, publishTo, notes, drawings, calls, isMember } = ctx;
+  const { req, res, method, path, url, user, db, state, appendEvent, requireMember, roomMembers, blockedEitherWay, canSendToRoom, allow, now, dataDir, isSilent, voiceMuted, push, care, publishTo, notes, drawings, calls, isMember, recording } = ctx;
 
   if (await notes(ctx) || await drawings.handle(ctx)) return true;
 
@@ -229,7 +230,20 @@ export async function handleFeatures(ctx) {
         sendError(res, 400, "invalid_voice", "Voice message is empty.");
         return true;
       }
-      const voiceId = id();
+      const named = kind && recordingName(req.headers["x-recording"]);
+      if (kind && !named) return refuseName(res, req.headers["x-recording"]);
+      const known = named && db.prepare("SELECT room_id, author_id FROM voice_clips WHERE id = ?").get(named);
+      if (known) {
+        // The app then deletes its own copy, so this must really be the same recording.
+        if (known.room_id !== roomId || known.author_id !== user.id) return refuseName(res, named);
+        sendError(res, 409, "taken", "This recording is already here.");
+        return true;
+      }
+      if (named && recording.isDiscarded(roomId, named)) {
+        sendError(res, 410, "discarded", "This recording was discarded.");
+        return true;
+      }
+      const voiceId = named || id();
       const filePath = join(dataDir, "voice", `${voiceId}.m4a`);
       db.vault.writeFile(filePath, audio);
       db.prepare(`
@@ -430,6 +444,7 @@ export async function handleFeatures(ctx) {
         sendError(res, 403, "forbidden", "Only the person who sent this can delete it.");
         return true;
       }
+      if (clip.kind === "conversation") recording.discard(clip.room_id, clip.id);
       forgetFiles(db, dataDir, "voice_clips", "id", clip.id);
       db.prepare("DELETE FROM voice_clips WHERE id = ?").run(clip.id);
       appendEvent(clip.room_id, user.id, "voice.changed", { voiceId: clip.id });
@@ -690,7 +705,7 @@ export async function handleFeatures(ctx) {
   if (method === "GET" && path === "/v1/privacy") {
     send(res, 200, {
       contact: "privacy@soulbeat.local",
-      summary: "Soulbeat stores account, room, and optional health-summary data so partners can stay in touch. Health sharing is off until you grant each metric to one partner. Voice clips are kept for 7 days and health summaries and care alerts for 30 days. Distance sharing is off until you turn it on. Then the server keeps only your latest position, for at most 1 day, and shows the other person only the distance. Messages about leaving or being nearby are kept for 1 day. Weight and cycle entries are private until you share them, and are kept until you delete them. Live video and live voice pass through the server and are not stored, unless someone in the conversation records it, which everyone in it can see. A recorded video call is kept until one of the two people deletes it, and so is a recorded conversation of live voice. A short voice in your circle is kept while it is there, and 7 days longer. If you turn on notifications through ntfy, that service (ntfy.sh, unless the server names another) carries short messages about what happened. They contain no names, words, or places, except for care alerts: if you share health data and the other person asked to be told about a limit, that message says your name, the reading, and the limit. Pictures, videos, and chat messages are kept until the person who sent them deletes them. Notes, stickers, drawings, and recorded notification sounds are kept until someone in your room deletes them. The server encrypts what you share before it writes it to its disk. Whoever runs the server holds the key and could read it. You can export or delete your account data from Settings. Deleting your account also deletes what you sent, your lines in shared drawings, and everything that is kept only for you. Shared notes stay for the other person, without your name. A room and everything in it is deleted when nobody is in it any more. This local build is not a published policy.",
+      summary: "Soulbeat stores account, room, and optional health-summary data so partners can stay in touch. Health sharing is off until you grant each metric to one partner. Voice clips are kept for 7 days and health summaries and care alerts for 30 days. Distance sharing is off until you turn it on. Then the server keeps only your latest position, for at most 1 day, and shows the other person only the distance. Messages about leaving or being nearby are kept for 1 day. Weight and cycle entries are private until you share them, and are kept until you delete them. Live video and live voice pass through the server and are not stored, unless someone in the conversation records it. This needs the permission of everyone in the room, and everyone sees a sign while it happens. The server keeps whether you allowed it, when, and which text you answered, until you leave the room. When a recording is deleted, it remembers the number of that recording until the room is gone, so that it cannot come back. A recorded video call is kept until one of the two people deletes it, and so is a recorded conversation of live voice. A short voice in your circle is kept while it is there, and 7 days longer. If you turn on notifications through ntfy, that service (ntfy.sh, unless the server names another) carries short messages about what happened. They contain no names, words, or places, except for care alerts: if you share health data and the other person asked to be told about a limit, that message says your name, the reading, and the limit. Pictures, videos, and chat messages are kept until the person who sent them deletes them. Notes, stickers, drawings, and recorded notification sounds are kept until someone in your room deletes them. The server encrypts what you share before it writes it to its disk. Whoever runs the server holds the key and could read it. You can export or delete your account data from Settings. Deleting your account also deletes what you sent, your lines in shared drawings, and everything that is kept only for you. Shared notes stay for the other person, without your name. A room and everything in it is deleted when nobody is in it any more. This local build is not a published policy.",
     });
     return true;
   }
